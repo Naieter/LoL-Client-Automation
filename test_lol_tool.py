@@ -1172,6 +1172,91 @@ class TestRanked5sScoutingBans(unittest.TestCase):
         self.assertEqual(_patched(lcu)[0][0], YASUO)
 
 
+RENGAR, JARVAN, SION = 107, 59, 14
+
+
+def _replay_2026_12_04(enemy_pick_hover=None, ally_pick_hover=None):
+    """Ranked 5s champ select exactly as debug.log recorded it at 21:28:04 on
+    2026-12-04: seats were reshuffled (the user started in cell 5, ended in
+    cell 9), eight bans were already done — cell 5 banned Rengar — and
+    session.bans was EMPTY, as it was all game. Cell 9's ban (id 14) is up."""
+    done = [("0", 266), ("5", RENGAR), ("1", 41), ("6", 412),
+            ("2", 35), ("7", 76), ("8", 142), ("3", 267)]
+    bans = [{"id": i, "actorCellId": int(c), "type": "ban", "championId": ch,
+             "completed": True, "isInProgress": False,
+             "isAllyAction": int(c) >= 5} for i, (c, ch) in enumerate(done)]
+    bans += [{"id": 14, "actorCellId": 9, "type": "ban", "championId": 0,
+              "completed": False, "isInProgress": True, "isAllyAction": True},
+             {"id": 15, "actorCellId": 4, "type": "ban", "championId": 0,
+              "completed": False, "isInProgress": False, "isAllyAction": False}]
+    picks = [{"id": 20 + c, "actorCellId": c, "type": "pick", "championId": ch,
+              "completed": True, "isInProgress": False, "isAllyAction": c >= 5}
+             for c, ch in ((5, 21), (6, 517), (7, 19), (0, 61), (1, 64), (2, 201))]
+    if enemy_pick_hover:
+        picks.append({"id": 40, "actorCellId": 3, "type": "pick", "championId": enemy_pick_hover,
+                      "completed": False, "isInProgress": False, "isAllyAction": False})
+    if ally_pick_hover:
+        picks.append({"id": 41, "actorCellId": 8, "type": "pick", "championId": ally_pick_hover,
+                      "completed": False, "isInProgress": False, "isAllyAction": True})
+    my_team = [{"cellId": c, "summonerId": 100 + c, "championId": ch,
+                "championPickIntent": intent, "assignedPosition": pos}
+               for c, ch, intent, pos in ((5, 21, 0, "bottom"), (6, 517, 0, "middle"),
+                                          (7, 19, 0, "jungle"), (8, 0, 0, "utility"),
+                                          (9, 0, SION, "top"))]
+    their = [{"cellId": c, "summonerId": 100 + c, "championId": 0, "assignedPosition": ""}
+             for c in range(5)]
+    return {"localPlayerCellId": 9, "myTeam": my_team, "theirTeam": their,
+            "actions": [bans, picks], "bans": {"myTeamBans": [], "theirTeamBans": []},
+            "timer": {"adjustedTimeLeftInPhase": 30000, "isInfinite": False,
+                      "phase": "BAN_PICK"}}
+
+
+class TestSequentialBansReplay(unittest.TestCase):
+    """Regression for 2026-12-04: when not first ban in Ranked 5s, the ban
+    'doesn't hover or fire' — the tool kept hovering an already-banned champ."""
+
+    def setUp(self):
+        cf = lol_tool.CONFIG_FILE
+        if cf.exists():
+            cf.unlink()
+
+    def test_skips_a_champion_a_teammate_already_banned(self):
+        plan = lambda s: ([RENGAR, JARVAN], {RENGAR: "a", JARVAN: "b"}, 0)
+        eng, lcu, _ = _r5s_engine(_replay_2026_12_04(), plan)
+        eng._handle_champ_select(eng._cfg())
+        self.assertEqual(_patched(lcu), [(JARVAN, False)])     # not Rengar again
+
+    def test_ban_lists_skip_it_too_without_scouting(self):
+        eng, lcu, _ = _r5s_engine(_replay_2026_12_04(), None,
+                                  {"permaBans": [RENGAR, JARVAN]}, queue=420)
+        eng._handle_champ_select(eng._cfg())
+        self.assertEqual(_patched(lcu)[0][0], JARVAN)
+
+    def test_every_earlier_ban_counts(self):
+        plan = lambda s: ([266, 41, 412, 35, 76, 142, 267, RENGAR, JARVAN], {}, 0)
+        eng, lcu, _ = _r5s_engine(_replay_2026_12_04(), plan)
+        eng._handle_champ_select(eng._cfg())
+        self.assertEqual(_patched(lcu)[0][0], JARVAN)
+
+    def test_enemy_pick_hover_can_be_banned(self):
+        plan = lambda s: ([ZED, JARVAN], {}, 0)
+        eng, lcu, _ = _r5s_engine(_replay_2026_12_04(enemy_pick_hover=ZED), plan)
+        eng._handle_champ_select(eng._cfg())
+        self.assertEqual(_patched(lcu)[0][0], ZED)
+
+    def test_ally_pick_hover_is_still_protected(self):
+        plan = lambda s: ([AHRI, JARVAN], {}, 0)
+        eng, lcu, _ = _r5s_engine(_replay_2026_12_04(ally_pick_hover=AHRI), plan)
+        eng._handle_champ_select(eng._cfg())
+        self.assertEqual(_patched(lcu)[0][0], JARVAN)
+
+    def test_locked_picks_from_either_team_are_never_banned(self):
+        plan = lambda s: ([61, 21, JARVAN], {}, 0)            # 61 enemy-locked, 21 ally-locked
+        eng, lcu, _ = _r5s_engine(_replay_2026_12_04(), plan)
+        eng._handle_champ_select(eng._cfg())
+        self.assertEqual(_patched(lcu)[0][0], JARVAN)
+
+
 class _PlanHost:
     """Enough of App for _scout_ban_plan."""
     _scout_ban_plan            = lol_tool.App._scout_ban_plan
@@ -1258,6 +1343,7 @@ if __name__ == "__main__":
         TestSpellKeys,
         TestRanked5sScoutingBans,
         TestScoutBanPlan,
+        TestSequentialBansReplay,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

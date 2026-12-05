@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.24.0"
+APP_VERSION = "1.24.1"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -1297,6 +1297,17 @@ class AutoEngine:
             if int(bid): bans.add(int(bid))
         for bid in session.get("bans", {}).get("theirTeamBans", []):
             if int(bid): bans.add(int(bid))
+        # Draft queues with one-at-a-time bans (Ranked 5s, seen live
+        # 2026-12-04) leave session.bans EMPTY all champ select: a finished
+        # ban exists only as a completed ban action. Without this, a later
+        # ban kept hovering a champion a teammate had already banned — the
+        # client ignores that hover, so nothing showed and the turn was lost.
+        for _grp in session.get("actions", []):
+            for _act in _grp:
+                if _act.get("type") == "ban" and _act.get("completed"):
+                    _cid = int(_act.get("championId", 0) or 0)
+                    if _cid:
+                        bans.add(_cid)
 
         # A teammate's champion can surface in THREE places depending on lobby
         # type and moment: championPickIntent (declared intent), their pick
@@ -1337,11 +1348,19 @@ class AutoEngine:
         # them). Include every pick action's champion: uncompleted = someone's
         # current hover, completed = already picked — neither may be banned.
         # (Our own hover counts too: never ban the champion we intend to pick.)
+        # An ENEMY's uncompleted hover is the exception: the client only
+        # refuses to ban an ally's intended pick, and when the enemy team is
+        # visible (Ranked 5s) their hover is exactly what's worth banning.
+        ally_cells = {str(p.get("cellId")) for p in session.get("myTeam", [])}
         for _grp in session.get("actions", []):
             for _act in _grp:
                 if _act.get("type") == "pick":
                     _cid = int(_act.get("championId", 0) or 0)
-                    if _cid:
+                    if not _cid:
+                        continue
+                    is_ally = (str(_act.get("actorCellId")) in ally_cells
+                               if ally_cells else bool(_act.get("isAllyAction", True)))
+                    if _act.get("completed") or is_ally:
                         pick_intents.add(_cid)
 
         assigned_role = ""
