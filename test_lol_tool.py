@@ -1320,6 +1320,294 @@ class TestScoutBanPlan(unittest.TestCase):
         self.assertEqual(lol_tool.App._scout_ban_suggestions(
             roster, {("Foe5", "NA1"): _pool(("Zed", 40, 26))}), [])
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Scouting from the League client's own match history (timelines) — synthetic
+# games shaped like the LCU's /games/{id} + /game-timelines/{id} payloads.
+_LANE_XY = {"TOP": (1500, 12500), "JUNGLE": (5000, 9000), "MIDDLE": (7400, 7300),
+            "BOTTOM": (12500, 1500), "UTILITY": (12400, 1700)}
+_ROLES5 = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
+
+
+def _mh_game(gid=1, me=1, win=True, kills=(), gold=None, cs=None, dur=1800,
+             queue=420, me_stats=None):
+    """Ten players, pid 1-5 blue (TOP, JG, MID, ADC, SUP), 6-10 red likewise.
+    The target (`me`) has puuid 'P-me'. Riot's own lane labels are
+    deliberately wrong, as seen live. `gold`/`cs` = {pid: per-minute bonus}."""
+    gold, cs = gold or {}, cs or {}
+    parts, idents = [], []
+    for pid in range(1, 11):
+        role = _ROLES5[(pid - 1) % 5]
+        team = 100 if pid <= 5 else 200
+        st = {"win": (team == (100 if me <= 5 else 200)) == win,
+              "kills": 0, "deaths": 0, "assists": 0,
+              "totalDamageDealtToChampions": 10000, "totalDamageTaken": 15000,
+              "totalMinionsKilled": 20 if role == "UTILITY" else 150,
+              "visionScore": 20,
+              "wardsKilled": 2}
+        if pid == me and me_stats:
+            st.update(me_stats)
+        parts.append({"participantId": pid, "teamId": team, "championId": 100 + pid,
+                      "spell1Id": 11 if role == "JUNGLE" else 4, "spell2Id": 14,
+                      "stats": st, "timeline": {"lane": "JUNGLE", "role": "NONE"}})
+        idents.append({"participantId": pid,
+                       "player": {"puuid": "P-me" if pid == me else f"P{pid}"}})
+    frames = []
+    for m in range(dur // 60 + 1):
+        pf = {}
+        for pid in range(1, 11):
+            role = _ROLES5[(pid - 1) % 5]
+            x, y = _LANE_XY[role]
+            if pid > 5:                       # red side stands a bit closer to its base
+                x, y = (x + 300, y + 300) if role != "TOP" else (x + 300, y + 900)
+            pf[str(pid)] = {
+                "position": {"x": x, "y": y} if m else {"x": 500, "y": 500},
+                "minionsKilled": m * (1 if role == "UTILITY" else 0 if role == "JUNGLE" else 7)
+                                 + m * cs.get(pid, 0),
+                "jungleMinionsKilled": m * 5 if role == "JUNGLE" else 0,
+                "totalGold": 500 + m * (400 + gold.get(pid, 0)),
+            }
+        frames.append({"timestamp": m * 60000, "participantFrames": pf, "events": []})
+    for ts, killer, victim, assists in kills:
+        frames[min(len(frames) - 1, ts // 60000 + 1)]["events"].append(
+            {"type": "CHAMPION_KILL", "timestamp": ts, "killerId": killer,
+             "victimId": victim, "assistingParticipantIds": list(assists)})
+    game = {"gameId": gid, "gameCreation": 1_000_000 + gid, "queueId": queue,
+            "mapId": 11, "gameDuration": dur, "participants": parts,
+            "participantIdentities": idents}
+    return game, {"frames": frames}
+
+
+class TestClientHistoryScouting(unittest.TestCase):
+
+    def test_roles_come_from_positions_not_riot_labels(self):
+        game, tl = _mh_game()
+        roles = lol_tool._mh_role_map(game, tl)
+        self.assertEqual([roles[p] for p in range(1, 11)], _ROLES5 * 2)
+
+    def test_digest_reads_early_deaths_and_lane_diffs(self):
+        game, tl = _mh_game(me=3, kills=[
+            (150_000, 8, 3, []),          # first blood: solo-killed by enemy mid
+            (420_000, 7, 3, [8]),         # ganked by jungle + mid before 10
+            (700_000, 0, 3, []),          # executed by a tower before 15
+            (800_000, 3, 8, []),          # a solo kill back
+            (1_200_000, 9, 3, [])],       # late death: not early
+            gold={8: 100}, cs={8: 2})
+        d = lol_tool._mh_digest(game, tl, "P-me")
+        self.assertEqual(d["role"], "MIDDLE")
+        self.assertTrue(d["fb_victim"])
+        self.assertEqual((d["deaths10"], d["deaths15"]), (2, 3))
+        self.assertEqual(d["solo_deaths15"], 1)
+        self.assertEqual(d["ganked15"], 1)
+        self.assertEqual(d["executed"], 1)
+        self.assertEqual(d["solo_kills15"], 1)
+        self.assertEqual(d["first_death"], 150)
+        self.assertEqual(d["csd10"], -20)          # 2 CS/min behind for 10 min
+        self.assertEqual(d["gd15"], -1500)         # 100 gold/min behind for 15
+        self.assertEqual(d["team_gd15"], -1500)
+
+    def test_bot_lane_two_v_two_is_not_a_gank(self):
+        game, tl = _mh_game(me=4, kills=[(300_000, 9, 4, [10])])
+        d = lol_tool._mh_digest(game, tl, "P-me")
+        self.assertEqual(d["role"], "BOTTOM")
+        self.assertEqual(d["ganked15"], 0)
+        game, tl = _mh_game(me=4, kills=[(300_000, 9, 4, [10, 7])])
+        self.assertEqual(lol_tool._mh_digest(game, tl, "P-me")["ganked15"], 1)
+
+    def test_digest_none_when_player_not_in_game(self):
+        game, tl = _mh_game()
+        self.assertIsNone(lol_tool._mh_digest(game, tl, "someone-else"))
+
+    def _digests(self, n, **kw):
+        out = []
+        for i in range(n):
+            game, tl = _mh_game(gid=i + 1, **kw)
+            out.append(lol_tool._mh_digest(game, tl, "P-me"))
+        return out
+
+    def test_first_blood_donor_leads_the_tags(self):
+        early = [(120_000, 6, 1, []), (300_000, 6, 1, []), (500_000, 6, 1, [])]
+        ds = self._digests(5, me=1, kills=early)
+        tags = lol_tool._scout_deep_tags(ds)
+        self.assertEqual(tags[0][0], "🎁 Gives first blood (5 of 5)")
+        texts = " | ".join(t for t, _ in tags)
+        self.assertIn("🪦 Dies early (3.0 deaths <10m, usual 1.3)", texts)
+        self.assertIn("🥩 Gets solo-killed (3.0/game <15m)", texts)
+
+    def test_one_early_death_a_game_is_normal(self):
+        # 70% of real games have a death before 10; one a game is no story,
+        # except the first-blood count (once every game is still unusual)
+        ds = self._digests(6, me=3, kills=[(400_000, 8, 3, [])])
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds))
+        self.assertNotIn("Dies early", texts)
+        self.assertNotIn("solo-killed", texts)
+
+    def test_role_sets_the_bar(self):
+        # 50 s of CC a game: a lot for a mid laner, normal for a support
+        mid = self._digests(5, me=3, me_stats={"timeCCingOthers": 60})
+        sup = self._digests(5, me=5, me_stats={"timeCCingOthers": 60})
+        self.assertIn("⛓ CC machine (60s/game)",
+                      " | ".join(t for t, _ in lol_tool._scout_deep_tags(mid)))
+        self.assertNotIn("CC machine",
+                         " | ".join(t for t, _ in lol_tool._scout_deep_tags(sup)))
+
+    def test_throws_and_surrenders(self):
+        ds = self._digests(4, me=1, win=False, gold={1: 200, 2: 200}, dur=1200)
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds))
+        self.assertIn("🤡 Throws leads (lost 4 up 2.5k+ at 15)", texts)
+        self.assertIn("🏳 Surrenders fast (4 of 4 losses <21m)", texts)
+        self.assertIn("💰 Ahead at 15 (+3.0k gold vs lane)", texts)
+
+    def test_jungler_first_gank_side(self):
+        ds = self._digests(5, me=2, kills=[(240_000, 2, 9, [])])
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds))
+        self.assertIn("🗺 Ganks bot first (5 of 5)", texts)
+
+    def test_mid_roamer(self):
+        ds = self._digests(5, me=3, kills=[(300_000, 3, 6, []), (500_000, 3, 9, [1]),
+                                            (700_000, 3, 10, [4])])
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds))
+        self.assertIn("🛼 Roams (3.0 kills in other lanes <14m)", texts)
+
+    def test_quiet_player_gets_no_drama(self):
+        ds = self._digests(6, me=1)
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds))
+        self.assertNotIn("first blood", texts)
+        self.assertNotIn("Throws", texts)
+        self.assertIn("🧘 Safe early game", texts)
+
+    def test_needs_four_games(self):
+        self.assertEqual(lol_tool._scout_deep_tags(self._digests(3, me=1,
+                         kills=[(120_000, 6, 1, [])])), [])
+
+    def test_champion_record_only_for_current_pick(self):
+        ds = self._digests(4, me=2, win=False)
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds, champ_id=102))
+        self.assertIn("📊 0W 4L on this champ", texts)
+        texts = " | ".join(t for t, _ in lol_tool._scout_deep_tags(ds, champ_id=999))
+        self.assertNotIn("on this champ", texts)
+
+    def test_tag_glyphs_do_not_clash_with_opgg_tags(self):
+        import re
+        src = Path(lol_tool.__file__).read_text(encoding="utf-8")
+        deep = src[src.index("def _scout_deep_tags"):src.index("# ── TFT")]
+        opgg = src[src.index("def _scout_tags("):src.index("def _scout_current_bans")]
+        glyph = lambda text: {m for m in re.findall(r'f?"(\S+) ', text)
+                              if any(ord(c) > 0x2000 for c in m)}
+        # 💥/🕊 replace op.gg's damage tags when client history exists — never both
+        clash = (glyph(deep) & glyph(opgg)) - {"💥", "🕊"}
+        self.assertEqual(clash, set())
+
+    def test_stat_tiles(self):
+        ds = self._digests(4, me=1, kills=[(120_000, 6, 1, [])], cs={1: 2})
+        tiles = {lab: (val, mood) for lab, val, mood in lol_tool._scout_form_stats(ds)}
+        self.assertEqual(tiles["LAST 4"], ("4W 0L", "good"))
+        self.assertEqual(tiles["DEATHS <10M"], ("1.0", None))     # normal for top
+        self.assertEqual(tiles["FB GIVEN"], ("4/4", "bad"))
+        self.assertEqual(tiles["CS @10"], ("+20", "good"))
+        self.assertEqual(tiles["GOLD @15"], ("+0", None))
+        short = [lab for lab, _v, _m in lol_tool._scout_form_stats(ds, compact=True)]
+        self.assertEqual(short, ["LAST 4", "KDA", "DEATHS <10M", "GOLD @15", "KILL PART."])
+        self.assertEqual(lol_tool._scout_form_stats([]), [])
+
+    def test_tags_group_into_weak_strong_notes(self):
+        g = lol_tool._scout_group_tags([("🎁 Gives first blood (4 of 10)", "x"),
+                                        ("🥊 Lane bully (1.2 solo kills/game <15m)", "x"),
+                                        ("🤝 Duo with Bob (4 games)", "x"),
+                                        ("📊 5W 0L on this champ (last 5)", lol_tool.GREEN),
+                                        ("🔥 Ranked hot streak", "x")])
+        self.assertEqual([t.split(" ")[0] for t, _ in g["weak"]], ["🎁"])
+        self.assertEqual([t.split(" ")[0] for t, _ in g["strong"]], ["🥊", "📊", "🔥"])
+        self.assertEqual([t.split(" ")[0] for t, _ in g["info"]], ["🤝"])
+
+    def test_card_puts_gameplay_first_and_duo_last(self):
+        from unittest.mock import patch
+        with patch.object(lol_tool.tk, "Label", MagicMock()),              patch.object(lol_tool.tk, "Frame", MagicMock()):
+            self._card_order()
+
+    def _card_order(self):
+        drawn = {}
+        class Host:
+            _scout_card = lol_tool.App._scout_card
+            _scout_tags = staticmethod(lol_tool.App._scout_tags)
+            def _scout_measure(self, t, f): return 10
+            _scout_rank_parts = lol_tool.App._scout_rank_parts
+            def _scout_pool_line(self, data, limit=4): return ""
+            def _scout_tag_flow(self, card, tags, avail, compact, px, max_rows=None):
+                drawn.setdefault("tags", []).extend(tags)
+        h = Host()
+        h.ddragon = MagicMock(); h.ddragon.find_id.return_value = 101
+        ds = self._digests(5, me=1, kills=[(120_000, 6, 1, []), (300_000, 6, 1, []),
+                                           (500_000, 6, 1, [])])
+        h._scout_cache = {("Foe", "NA1"): {"prof": {"hot_streak": True}, "games": [],
+                                          "ok": True, "deep": ds}}
+        duo = {("Foe", "NA1"): [("🤝 Duo with Bob (4 games)", "m")]}
+        h._scout_card(MagicMock(), {"name": "Foe", "tag": "NA1", "ally": False,
+                                    "bot": False, "champ": "Champ101"},
+                      duo, 600, compact=False)
+        texts = [t for t, _ in drawn["tags"]]
+        self.assertTrue(texts[0].startswith("🎁 Gives first blood"))   # weak spots first
+        self.assertIn("🔥 Ranked hot streak", texts)
+        self.assertEqual(texts[-1], "🤝 Duo with Bob (4 games)")
+        self.assertTrue(any(t.startswith("📊 5W 0L") for t in texts))
+        labels = [c.kwargs.get("text", "") for c in lol_tool.tk.Label.call_args_list]
+        self.assertIn("LAST 5", labels)
+        self.assertIn("5W 0L", labels)
+        # still reading the client's history → says so where the tiles go
+        h._scout_cache[("Foe", "NA1")]["deep"] = None
+        drawn.clear()
+        lol_tool.tk.Label.reset_mock()
+        h._scout_card(MagicMock(), {"name": "Foe", "tag": "NA1", "ally": False,
+                                    "bot": False}, {}, 600, compact=False)
+        labels = [c.kwargs.get("text", "") for c in lol_tool.tk.Label.call_args_list]
+        self.assertTrue(any(str(t).startswith("Reading their last 10 games") for t in labels))
+
+    def test_scoutable_filters(self):
+        ok = {"mapId": 11, "queueId": 420, "gameDuration": 1500}
+        self.assertTrue(lol_tool._mh_scoutable(ok))
+        self.assertFalse(lol_tool._mh_scoutable(dict(ok, mapId=12)))          # ARAM
+        self.assertFalse(lol_tool._mh_scoutable(dict(ok, queueId=850)))       # bots
+        self.assertFalse(lol_tool._mh_scoutable(dict(ok, gameDuration=200)))  # remake
+
+    def test_fetch_reads_client_history_and_reuses_games(self):
+        import threading
+        games = {gid: _mh_game(gid=gid, me=1) for gid in (11, 12)}
+        lst = {"games": {"games": [
+            {"gameId": 11, "mapId": 11, "queueId": 420, "gameDuration": 1800},
+            {"gameId": 99, "mapId": 12, "queueId": 450, "gameDuration": 1100},
+            {"gameId": 12, "mapId": 11, "queueId": 710, "gameDuration": 1800}]}}
+        calls = []
+
+        def get(ep, timeout=5, params=None):
+            calls.append(ep)
+            if ep.startswith("/lol-summoner/v1/alias/lookup"):
+                return _FakeResp(200, {"puuid": "P-me"} if params == {
+                    "gameName": "Foe", "tagLine": "NA1"} else {})
+            if "/products/lol/P-me/matches" in ep:
+                return _FakeResp(200, lst)
+            gid = int(ep.rsplit("/", 1)[1])
+            if "/game-timelines/" in ep:
+                return _FakeResp(200, games[gid][1])
+            return _FakeResp(200, games[gid][0])
+
+        class Host:
+            _scout_mh_get = lol_tool.App._scout_mh_get
+            _scout_deep_fetch = lol_tool.App._scout_deep_fetch
+        h = Host()
+        h._lcu = MagicMock()
+        h._lcu.get.side_effect = get
+        h._scout_mh_sem = threading.BoundedSemaphore(4)
+        h._scout_mh_games = {}
+        ds = h._scout_deep_fetch("Foe", "NA1")
+        self.assertEqual([d["gid"] for d in ds], ["11", "12"])   # ARAM skipped
+        self.assertFalse(any("/99" in c for c in calls))
+        n = len(calls)
+        h._scout_deep_fetch("Foe", "NA1")
+        self.assertEqual(len(calls) - n, 2)       # lookup + list; games cached
+        h._lcu = None
+        self.assertEqual(h._scout_deep_fetch("Foe", "NA1"), [])
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
@@ -1344,6 +1632,7 @@ if __name__ == "__main__":
         TestRanked5sScoutingBans,
         TestScoutBanPlan,
         TestSequentialBansReplay,
+        TestClientHistoryScouting,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

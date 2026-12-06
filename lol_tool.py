@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.24.1"
+APP_VERSION = "1.25.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -866,8 +866,8 @@ class LCU:
         except Exception:
             return False
 
-    def get(self, ep: str):
-        return self._sess.get(f"{self._base}{ep}", timeout=5)
+    def get(self, ep: str, timeout: float = 5, params=None):
+        return self._sess.get(f"{self._base}{ep}", timeout=timeout, params=params)
 
     def post(self, ep: str, body=None):
         return self._sess.post(f"{self._base}{ep}", json=body, timeout=5)
@@ -886,6 +886,492 @@ class LCU:
             f"{self._base}/lol-champ-select/v1/session/actions/{action_id}/complete",
             json={}, timeout=5
         )
+
+
+# ── Scouting: the League client's own match history ─────────────────────────
+# The LCU serves any player's recent games (by puuid), the full game with all
+# ten players' end-of-game stats, and a per-minute timeline with every kill
+# (verified live 2026-12-05). That is the only source with *when* someone died,
+# so early-game habits — first blood given, deaths before 10, solo deaths,
+# lane gold/CS diffs, thrown leads — come from here, not op.gg.
+#   GET /lol-summoner/v1/alias/lookup?gameName=&tagLine=     → puuid
+#   GET /lol-match-history/v1/products/lol/{puuid}/matches   → own stats only
+#   GET /lol-match-history/v1/games/{gameId}                 → all ten players
+#   GET /lol-match-history/v1/game-timelines/{gameId}        → frames + kills
+# Riot's lane/role labels in that data are unreliable (two junglers, no top
+# was the first sample), so roles are worked out from smite/jungle CS and
+# where each player stands in minutes 2-14.
+SCOUT_MH_GAMES   = 10      # recent Summoner's Rift games digested per player
+SCOUT_MH_SCAN    = 40      # how far back the match list is read to find them
+SCOUT_MH_BOT_QUEUES = {830, 840, 850, 870, 880, 890}
+SMITE_SPELL_ID   = 11
+
+
+def _mh_lane_of(x, y):
+    """Lane label for a map position on Summoner's Rift (0..~14800 square,
+    blue base bottom-left), or None for jungle/river/base."""
+    try:
+        x, y = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if abs(x - y) < 1800 and 2500 < x < 12300:
+        return "MIDDLE"
+    if (x < 3300 and y > 4500) or (y > 11500 and x < 10300):
+        return "TOP"
+    if (y < 3300 and x > 4500) or (x > 11500 and y < 10300):
+        return "BOTTOM"
+    return None
+
+
+def _mh_frame(timeline, minute):
+    frames = (timeline or {}).get("frames") or []
+    if minute < len(frames):
+        return frames[minute].get("participantFrames") or {}
+    return None
+
+
+def _mh_pf(frame, pid):
+    if not frame:
+        return {}
+    return frame.get(str(pid)) or frame.get(pid) or {}
+
+
+def _mh_role_map(game, timeline) -> dict:
+    """{participantId: TOP/JUNGLE/MIDDLE/BOTTOM/UTILITY}. A team whose roles
+    can't be told apart is left out, so lane comparisons simply skip it."""
+    from itertools import permutations
+    frames = (timeline or {}).get("frames") or []
+    teams: dict = {}
+    for p in (game or {}).get("participants") or []:
+        teams.setdefault(p.get("teamId"), []).append(p)
+    out = {}
+    for _team, members in teams.items():
+        if len(members) != 5:
+            continue
+        f8 = _mh_frame(timeline, min(8, max(0, len(frames) - 1)))
+
+        def jcs(p):
+            smite = SMITE_SPELL_ID in (p.get("spell1Id"), p.get("spell2Id"))
+            return (int(_mh_pf(f8, p["participantId"]).get("jungleMinionsKilled") or 0),
+                    smite)
+        jungler = max(members, key=jcs)
+        if jcs(jungler)[0] < 8 and not jcs(jungler)[1]:
+            continue                       # nobody jungled — can't place roles
+        rest = [p for p in members if p is not jungler]
+        counts = {}
+        for p in rest:
+            c = {"TOP": 0, "MIDDLE": 0, "BOTTOM": 0}
+            for m in range(2, min(15, len(frames))):
+                pos = _mh_pf(_mh_frame(timeline, m), p["participantId"]).get("position") or {}
+                lane = _mh_lane_of(pos.get("x"), pos.get("y"))
+                if lane:
+                    c[lane] += 1
+            counts[p["participantId"]] = c
+        best, best_score = None, -1
+        for perm in set(permutations(["TOP", "MIDDLE", "BOTTOM", "BOTTOM"])):
+            score = sum(counts[p["participantId"]][r] for p, r in zip(rest, perm))
+            if score > best_score:
+                best, best_score = perm, score
+        if not best or best_score <= 0:
+            continue
+        out[jungler["participantId"]] = "JUNGLE"
+        bot = []
+        for p, r in zip(rest, best):
+            out[p["participantId"]] = r
+            if r == "BOTTOM":
+                bot.append(p)
+        f10 = _mh_frame(timeline, min(10, max(0, len(frames) - 1)))
+        sup = min(bot, key=lambda p: (
+            int(_mh_pf(f10, p["participantId"]).get("minionsKilled") or 0),
+            int(p.get("stats", {}).get("totalMinionsKilled") or 0)))
+        out[sup["participantId"]] = "UTILITY"
+    return out
+
+
+def _mh_scoutable(g) -> bool:
+    """A match-list entry worth digesting: a real PvP Summoner's Rift game."""
+    try:
+        return (int(g.get("mapId") or 0) == 11
+                and int(g.get("queueId") or 0) > 0
+                and int(g.get("queueId") or 0) not in SCOUT_MH_BOT_QUEUES
+                and int(g.get("gameDuration") or 0) >= 600)
+    except (TypeError, ValueError):
+        return False
+
+
+def _mh_digest(game, timeline, puuid):
+    """Everything scouting wants from one game, for the player with `puuid`.
+    Pure: takes the LCU's /games/{id} and /game-timelines/{id} payloads."""
+    game = game or {}
+    pid = None
+    for ident in game.get("participantIdentities") or []:
+        if (ident.get("player") or {}).get("puuid") == puuid:
+            pid = ident.get("participantId")
+            break
+    parts = {p.get("participantId"): p for p in game.get("participants") or []}
+    me = parts.get(pid)
+    if me is None:
+        return None
+    st = me.get("stats") or {}
+    team = me.get("teamId")
+    mates = [p for p in parts.values() if p.get("teamId") == team]
+    foes = {p.get("participantId") for p in parts.values() if p.get("teamId") != team}
+    tsum = lambda key: sum(int((p.get("stats") or {}).get(key) or 0) for p in mates)
+    dur = int(game.get("gameDuration") or 0)
+    roles = _mh_role_map(game, timeline)
+    role = roles.get(pid)
+    opp = next((q for q, r in roles.items() if r == role and q in foes), None) \
+        if role else None
+
+    d = {
+        "gid": str(game.get("gameId", "")), "when": int(game.get("gameCreation") or 0),
+        "queue": int(game.get("queueId") or 0), "dur": dur,
+        "win": bool(st.get("win")), "champ_id": int(me.get("championId") or 0),
+        "role": role,
+        "k": int(st.get("kills") or 0), "d": int(st.get("deaths") or 0),
+        "a": int(st.get("assists") or 0),
+        "team_kills": tsum("kills"),
+        "dmg": int(st.get("totalDamageDealtToChampions") or 0),
+        "team_dmg": tsum("totalDamageDealtToChampions"),
+        "taken": int(st.get("totalDamageTaken") or 0),
+        "team_taken": tsum("totalDamageTaken"),
+        "heal": int(st.get("totalHeal") or 0),
+        "cc": int(st.get("timeCCingOthers") or 0),
+        "vision": int(st.get("visionScore") or 0),
+        "wards_placed": int(st.get("wardsPlaced") or 0),
+        "wards_killed": int(st.get("wardsKilled") or 0),
+        "turret_dmg": int(st.get("damageDealtToTurrets") or 0),
+        "spree": int(st.get("largestKillingSpree") or 0),
+        "multi": int(st.get("largestMultiKill") or 0),
+        "fb_kill": bool(st.get("firstBloodKill")) or bool(st.get("firstBloodAssist")),
+        "surrender": bool(st.get("gameEndedInSurrender")),
+        "fb_victim": False, "deaths10": 0, "deaths15": 0, "solo_deaths15": 0,
+        "solo_kills15": 0, "ganked15": 0, "executed": 0, "first_death": None,
+        "csd10": None, "gd15": None, "team_gd15": None,
+        "inv14": 0,          # kills they were in on (kill or assist) before 14
+        "roam14": 0,         # …of those, on a lane other than their own
+        "first_gank": None,  # jungle: lane of their first kill involvement < 10
+    }
+    group = lambda r: {"BOTTOM": "BOT", "UTILITY": "BOT"}.get(r, r)
+    kills = []
+    for fr in (timeline or {}).get("frames") or []:
+        for ev in fr.get("events") or []:
+            if ev.get("type") == "CHAMPION_KILL":
+                kills.append(ev)
+    kills.sort(key=lambda e: int(e.get("timestamp") or 0))
+    if kills and kills[0].get("victimId") == pid:
+        d["fb_victim"] = True
+    bot_lane = role in ("BOTTOM", "UTILITY")
+    for ev in kills:
+        ts = int(ev.get("timestamp") or 0)
+        killer = ev.get("killerId")
+        helpers = [a for a in ev.get("assistingParticipantIds") or [] if a in foes]
+        if ev.get("victimId") == pid:
+            if d["first_death"] is None:
+                d["first_death"] = ts // 1000
+            if killer not in foes:
+                d["executed"] += 1                  # tower / minions / monster
+            if ts < 600_000:
+                d["deaths10"] += 1
+            if ts < 900_000:
+                d["deaths15"] += 1
+                if killer in foes and not helpers:
+                    d["solo_deaths15"] += 1
+                if killer in foes and 1 + len(helpers) >= (3 if bot_lane else 2):
+                    d["ganked15"] += 1
+        else:
+            if killer == pid and ts < 900_000 and not ev.get("assistingParticipantIds"):
+                d["solo_kills15"] += 1
+            involved = killer == pid or pid in (ev.get("assistingParticipantIds") or [])
+            if involved and ts < 840_000:
+                d["inv14"] += 1
+                where = group(roles.get(ev.get("victimId")))
+                if role and where and where != "JUNGLE":
+                    if role != "JUNGLE" and where != group(role):
+                        d["roam14"] += 1
+                    if role == "JUNGLE" and ts < 600_000 and d["first_gank"] is None:
+                        d["first_gank"] = where
+
+    f10, f15 = _mh_frame(timeline, 10), _mh_frame(timeline, 15)
+    if opp is not None and f10:
+        mine, theirs = _mh_pf(f10, pid), _mh_pf(f10, opp)
+        if mine and theirs:
+            cs = lambda f: int(f.get("minionsKilled") or 0) + int(f.get("jungleMinionsKilled") or 0)
+            d["csd10"] = cs(mine) - cs(theirs)
+    if f15:
+        if opp is not None:
+            mine, theirs = _mh_pf(f15, pid), _mh_pf(f15, opp)
+            if mine and theirs:
+                d["gd15"] = int(mine.get("totalGold") or 0) - int(theirs.get("totalGold") or 0)
+        ours = sum(int(_mh_pf(f15, p.get("participantId")).get("totalGold") or 0) for p in mates)
+        theirs = sum(int(_mh_pf(f15, q).get("totalGold") or 0) for q in foes)
+        if ours and theirs:
+            d["team_gd15"] = ours - theirs
+    return d
+
+
+# What a normal game looks like per role — means over 600 player-games read
+# from the live client 2026-12-05 (60 recent SR games, all ten players each).
+# A tag fires only when a player is far from the norm FOR THE ROLES THEY
+# PLAYED: dying once before 10 min is normal (70% of games), bot laners hit
+# towers hard, supports CC a lot. Columns: first-blood victim rate, deaths
+# before 10, solo deaths <15, solo kills <15, deaths to ganks <15, deaths,
+# kill participation, team-damage share, damage-taken share, vision/min,
+# wards cleared, tower damage, CC seconds, kills involved <14, roam kills <14.
+_SCOUT_BASE_KEYS = ("fbv", "d10", "sd15", "sk15", "gk15", "deaths", "kp", "dmg",
+                    "taken", "vpm", "wk", "tur", "cc", "inv14", "roam14")
+_SCOUT_BASE = {r: dict(zip(_SCOUT_BASE_KEYS, v)) for r, v in {
+    "TOP":     (.12, 1.31, 1.33, 1.43, .84, 6.1, .36, .23, .24, .72, 1.1, 8600, 30, 2.6, .30),
+    "JUNGLE":  (.05, 0.93, 0.51, 0.58, 1.44, 6.2, .49, .17, .23, .82, 2.7, 2200, 30, 4.5, 0.0),
+    "MIDDLE":  (.09, 1.06, 1.05, 1.12, .96, 6.0, .43, .23, .18, .65, 1.4, 6700, 26, 3.2, .91),
+    "BOTTOM":  (.11, 1.41, 0.41, 0.19, .60, 6.7, .51, .23, .17, .67, 1.9, 7500, 20, 4.65, .24),
+    "UTILITY": (.12, 1.44, 0.22, 0.19, .88, 7.1, .55, .13, .18, 1.94, 4.8, 2000, 47, 4.9, .35),
+    None:      (.10, 1.23, 0.70, 0.70, .94, 6.4, .47, .20, .20, .96, 2.4, 5400, 30, 4.0, .36),
+}.items()}
+_LANE_WORD = {"TOP": "top", "MIDDLE": "mid", "BOT": "bot"}
+
+
+def _scout_expect(ds, key):
+    """What `key` would average over these games for a normal player in the
+    same roles (_SCOUT_BASE)."""
+    return sum(_SCOUT_BASE.get(d.get("role"), _SCOUT_BASE[None])[key]
+               for d in ds) / max(1, len(ds))
+
+
+def _scout_main_role(ds):
+    n = len(ds)
+    best = max(("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"),
+               key=lambda r: sum(1 for d in ds if d.get("role") == r))
+    return best if sum(1 for d in ds if d.get("role") == best) >= n / 2 else None
+
+
+def _scout_k(v):
+    """1234 → '+1.2k', -380 → '-380' (signed, short)."""
+    return f"{v / 1000:+.1f}k" if abs(v) >= 1000 else f"{round(v):+d}"
+
+
+def _scout_form_stats(digests, compact=False):
+    """The stat tiles on a scouting card: [(label, value, mood)], mood
+    'good' / 'bad' / None — judged against what's normal for the roles the
+    player played, the same yardstick the tags use. [] with no games."""
+    ds = [d for d in (digests or []) if d]
+    n = len(ds)
+    if not n:
+        return []
+    exp = lambda key: _scout_expect(ds, key)
+    avg = lambda f, pool=None: sum(f(d) for d in (pool or ds)) / max(1, len(pool or ds))
+    support = _scout_main_role(ds) == "UTILITY"
+    mood = lambda hi, lo: "good" if hi else ("bad" if lo else None)
+    out = []
+    w = sum(1 for d in ds if d["win"])
+    out.append((f"LAST {n}", f"{w}W {n - w}L", mood(w / n >= 0.7, w / n <= 0.3)))
+    k, dd, a = (sum(d[x] for d in ds) for x in ("k", "d", "a"))
+    kda = (k + a) / max(1, dd)
+    out.append(("KDA", f"{kda:.1f}", mood(kda >= 3.5, kda <= 1.5)))
+    d10 = avg(lambda d: d["deaths10"])
+    out.append(("DEATHS <10M", f"{d10:.1f}",
+                mood(d10 <= max(0.0, exp("d10") - 0.5), d10 >= exp("d10") + 0.5)))
+    if not compact:
+        fbv = sum(1 for d in ds if d["fb_victim"])
+        out.append(("FB GIVEN", f"{fbv}/{n}",
+                    mood(False, fbv >= 3 and fbv / n >= max(0.25, 2.5 * exp("fbv")))))
+        lane = [d for d in ds if d.get("csd10") is not None]
+        if len(lane) >= 3 and not support:
+            c = avg(lambda d: d["csd10"], lane)
+            out.append(("CS @10", f"{round(c):+d}", mood(c >= 10, c <= -10)))
+    lane = [d for d in ds if d.get("gd15") is not None]
+    if len(lane) >= 3:
+        g, cut = avg(lambda d: d["gd15"], lane), (400 if support else 700)
+        out.append(("GOLD @15", _scout_k(g), mood(g >= cut, g <= -cut)))
+    kp = avg(lambda d: (d["k"] + d["a"]) / max(1, d["team_kills"]))
+    out.append(("KILL PART.", f"{kp:.0%}", mood(kp >= exp("kp") + 0.10, kp <= exp("kp") - 0.10)))
+    if not compact:
+        dm = avg(lambda d: d["dmg"] / max(1, d["team_dmg"]))
+        out.append(("DMG SHARE", f"{dm:.0%}",
+                    mood(dm >= exp("dmg") + 0.06, not support and dm <= exp("dmg") - 0.06)))
+        v = avg(lambda d: d["vision"] / max(1.0, d["dur"] / 60))
+        out.append(("VISION/MIN", f"{v:.1f}", mood(v >= exp("vpm") * 1.35, v <= exp("vpm") * 0.65)))
+    return out
+
+
+def _scout_deep_tags(digests, champ_id=0):
+    """Tags from the client's match history digests: [(text, color)], early
+    game first. Each one compares the player with what's normal for the
+    roles they played (_SCOUT_BASE), so only real outliers show; rates need
+    ≥ 4 games. Text is 'Trait (number)' — compact cards drop the bracket."""
+    ds = [d for d in (digests or []) if d]
+    n = len(ds)
+    if n < 4:
+        return []
+    tags = []
+    cnt = lambda f: sum(1 for d in ds if f(d))
+    mean = lambda f, pool=None: (sum(f(d) for d in (pool or ds)) / max(1, len(pool or ds)))
+    exp = lambda key: _scout_expect(ds, key)
+    main_role = _scout_main_role(ds)
+    support = main_role == "UTILITY"
+    jungle = main_role == "JUNGLE"
+
+    # ── early game ──
+    fbv = cnt(lambda d: d["fb_victim"])
+    if fbv >= 3 and fbv / n >= max(0.25, 2.5 * exp("fbv")):
+        tags.append((f"🎁 Gives first blood ({fbv} of {n})", RED))
+    fbk = cnt(lambda d: d["fb_kill"])
+    if fbk >= 3 and fbk / n >= 0.3:
+        tags.append((f"🗡 Hunts first blood ({fbk} of {n})", GOLD))
+    d10 = mean(lambda d: d["deaths10"])
+    if d10 >= exp("d10") + 0.5:
+        tags.append((f"🪦 Dies early ({d10:.1f} deaths <10m, usual {exp('d10'):.1f})", RED))
+    elif n >= 6 and d10 <= 0.4:
+        tags.append((f"🧘 Safe early game ({d10:.1f} deaths <10m)", TEAL))
+    sd = mean(lambda d: d["solo_deaths15"])
+    if sd >= max(1.0, exp("sd15") + 0.6):
+        tags.append((f"🥩 Gets solo-killed ({sd:.1f}/game <15m)", RED))
+    sk = mean(lambda d: d["solo_kills15"])
+    if sk >= max(1.0, exp("sk15") + 0.6):
+        tags.append((f"🥊 Lane bully ({sk:.1f} solo kills/game <15m)", GOLD))
+    gk = mean(lambda d: d["ganked15"])
+    if not jungle and gk >= exp("gk15") + 0.5:
+        tags.append((f"🧲 Gank magnet ({gk:.1f} gank deaths/game <15m)", RED))
+    lane = [d for d in ds if d.get("csd10") is not None]
+    if len(lane) >= 3 and not support:
+        c = mean(lambda d: d["csd10"], lane)
+        if c >= 10:
+            tags.append((f"📈 Wins lane ({round(c):+d} CS @10)", GREEN))
+        elif c <= -10:
+            tags.append((f"🐢 Loses lane ({round(c):+d} CS @10)", RED))
+    lane = [d for d in ds if d.get("gd15") is not None]
+    if len(lane) >= 3:
+        g, cut = mean(lambda d: d["gd15"], lane), (400 if support else 700)
+        if g >= cut:
+            tags.append((f"💰 Ahead at 15 ({_scout_k(g)} gold vs lane)", GREEN))
+        elif g <= -cut:
+            tags.append((f"💸 Behind at 15 ({_scout_k(g)} gold vs lane)", RED))
+    inv = mean(lambda d: d["inv14"])
+    if inv >= exp("inv14") + 1.5:
+        tags.append((f"⚡ Early skirmisher ({inv:.1f} kills in <14m)", GOLD))
+    elif inv <= min(1.5, exp("inv14") - 1.5):
+        tags.append((f"🐑 Passive early ({inv:.1f} kills in <14m)", MUTED))
+    roam = mean(lambda d: d["roam14"])
+    if not jungle and roam >= exp("roam14") + 0.6:
+        tags.append((f"🛼 Roams ({roam:.1f} kills in other lanes <14m)", GOLD))
+    if jungle:
+        firsts = [d["first_gank"] for d in ds
+                  if d.get("role") == "JUNGLE" and d.get("first_gank")]
+        if len(firsts) >= 4:
+            top = max(set(firsts), key=firsts.count)
+            if firsts.count(top) / len(firsts) >= 0.6:
+                tags.append((f"🗺 Ganks {_LANE_WORD.get(top, top)} first"
+                             f" ({firsts.count(top)} of {len(firsts)})", GOLD))
+
+    # ── how their games go ──
+    wins = [d for d in ds if d["win"]]
+    losses = [d for d in ds if not d["win"]]
+    throws = cnt(lambda d: not d["win"] and (d.get("team_gd15") or 0) >= 2500)
+    if throws >= 2 and throws / max(1, len(losses)) >= 0.3:
+        tags.append((f"🤡 Throws leads (lost {throws} up 2.5k+ at 15)", RED))
+    comebacks = cnt(lambda d: d["win"] and (d.get("team_gd15") or 0) <= -2500)
+    if comebacks >= 2 and comebacks / max(1, len(wins)) >= 0.3:
+        tags.append((f"🧗 Comes back (won {comebacks} down 2.5k+ at 15)", GREEN))
+    early_ff = cnt(lambda d: not d["win"] and d["dur"] < 1260)
+    if early_ff >= 3 and early_ff / max(1, len(losses)) >= 0.4:
+        tags.append((f"🏳 Surrenders fast ({early_ff} of {len(losses)} losses <21m)", MUTED))
+    deaths = mean(lambda d: d["d"])
+    if deaths >= exp("deaths") + 2:
+        tags.append((f"⚰️ Grey-screen enjoyer ({deaths:.1f} deaths/game)", RED))
+    elif deaths <= exp("deaths") - 2:
+        tags.append((f"🛡 Hard to kill ({deaths:.1f} deaths/game)", TEAL))
+    execs = sum(d["executed"] for d in ds)
+    if execs >= 3:
+        tags.append((f"🏰 Dives towers ({execs} tower/minion deaths)", RED))
+    kp = mean(lambda d: (d["k"] + d["a"]) / max(1, d["team_kills"]))
+    if kp >= exp("kp") + 0.10:
+        tags.append((f"🧩 Always in fights ({kp:.0%} KP)", TEAL))
+    elif kp <= exp("kp") - 0.10:
+        tags.append((f"🍿 Spectator ({kp:.0%} KP)", RED))
+    share = mean(lambda d: d["dmg"] / max(1, d["team_dmg"]))
+    if share >= exp("dmg") + 0.06:
+        tags.append((f"💥 Main carry ({share:.0%} of team dmg)", GOLD))
+    elif not support and share <= exp("dmg") - 0.06:
+        tags.append((f"🕊 Pacifist ({share:.0%} of team dmg)", RED))
+    tank = mean(lambda d: d["taken"] / max(1, d["team_taken"]))
+    if tank >= exp("taken") + 0.05:
+        tags.append((f"🧱 Frontline ({tank:.0%} of dmg taken)", TEAL))
+    vpm = mean(lambda d: d["vision"] / max(1.0, d["dur"] / 60))
+    if vpm >= exp("vpm") * 1.35:
+        tags.append((f"🔭 Vision control ({vpm:.1f}/min, usual {exp('vpm'):.1f})", GREEN))
+    elif vpm <= exp("vpm") * 0.65:
+        tags.append((f"🦇 Plays blind ({vpm:.1f} vision/min)", RED))
+    wk = mean(lambda d: d["wards_killed"])
+    if n >= 6 and wk < 0.4 and exp("wk") >= 1:
+        tags.append(("🚧 Never clears wards", RED))
+    elif wk >= exp("wk") + 3:
+        tags.append((f"🧹 Ward janitor ({wk:.0f} cleared/game)", GREEN))
+    tur = mean(lambda d: d["turret_dmg"])
+    if tur >= exp("tur") + 3500:
+        tags.append((f"🏗 Split pusher ({tur / 1000:.1f}k tower dmg/game)", GOLD))
+    cc = mean(lambda d: d["cc"])
+    if cc >= exp("cc") + 15:
+        tags.append((f"⛓ CC machine ({cc:.0f}s/game)", TEAL))
+    spree = max(d["spree"] for d in ds)
+    if spree >= 12:
+        tags.append((f"👑 Snowballs ({spree}-kill spree)", GOLD))
+    if champ_id:
+        on = [d for d in ds if d.get("champ_id") == champ_id]
+        if len(on) >= 3:
+            w = sum(1 for d in on if d["win"])
+            tags.append((f"📊 {w}W {len(on) - w}L on this champ (last {n})",
+                         GREEN if w / len(on) >= 0.6 else
+                         (RED if w / len(on) <= 0.4 else MUTED)))
+    return tags
+
+
+# Which group a tag goes in on the card, by its unique glyph: weak spots
+# (what to exploit / cover), strengths (what to respect) and notes. A glyph
+# not listed here is grouped by its colour.
+_SCOUT_TAG_KIND = {
+    # client history
+    "🎁": "weak", "🪦": "weak", "🥩": "weak", "🧲": "weak", "🐢": "weak",
+    "💸": "weak", "🤡": "weak", "🏳": "weak", "⚰️": "weak", "🏰": "weak",
+    "🍿": "weak", "🕊": "weak", "🦇": "weak", "🚧": "weak",
+    "🗡": "strong", "🧘": "strong", "🥊": "strong", "📈": "strong",
+    "💰": "strong", "⚡": "strong", "🛼": "strong", "🧗": "strong",
+    "🛡": "strong", "🧩": "strong", "💥": "strong", "🔭": "strong",
+    "🧹": "strong", "🏗": "strong", "⛓": "strong", "👑": "strong",
+    "🐑": "info", "🗺": "info", "🧱": "info", "🤝": "info", "⏳": "info",
+    # op.gg
+    "🔥": "strong", "😈": "strong", "☠️": "strong", "🚀": "strong",
+    "🌾": "strong", "🧮": "strong", "👁": "strong", "💀": "strong", "🔪": "strong",
+    "📉": "weak", "🧊": "weak", "🐟": "weak", "⚔️": "weak", "🕸": "weak", "🙈": "weak",
+    "💤": "info", "🎖": "info", "🩸": "info", "🌱": "info", "🏅": "info",
+    "🎯": "info", "🔂": "info", "🃏": "info", "🎮": "info", "🧭": "info",
+    "🎭": "info", "🎲": "info", "🎢": "info", "🌙": "info", "👻": "info",
+}
+
+
+# Tags that only restate a stat tile: hidden on cards that show the tile.
+_SCOUT_TILE_TAGS = {"GOLD @15": ("💰", "💸"), "CS @10": ("📈", "🐢"),
+                    "KILL PART.": ("🧩",), "DMG SHARE": ("💥",), "VISION/MIN": ("🔭",),
+                    "KDA": ("📉",)}   # 📉 = op.gg's low ranked WR, already in the header
+
+
+def _scout_tag_kind(text, color=None):
+    glyph = str(text).split(" ", 1)[0]
+    kind = _SCOUT_TAG_KIND.get(glyph) or _SCOUT_TAG_KIND.get(glyph.rstrip("️"))
+    if kind:
+        return kind
+    if color == RED:
+        return "weak"
+    if color in (GREEN, GOLD):
+        return "strong"
+    return "info"
+
+
+def _scout_group_tags(tags):
+    """{'weak': [...], 'strong': [...], 'info': [...]}, order kept."""
+    out = {"weak": [], "strong": [], "info": []}
+    for text, color in tags or []:
+        out[_scout_tag_kind(text, color)].append((text, color))
+    return out
 
 
 # ── TFT "attack click on left click" override ───────────────────────────────
@@ -2571,6 +3057,9 @@ MUTED       = "#7a8ba0"   # subtitles (muted blue-grey)
 FAINT       = "#586a7c"   # hints / stat labels
 NAV_ACTIVE  = "#0f2133"   # highlighted sidebar row
 TEAL        = "#0ac8b9"   # hextech teal highlight
+SCOUT_BAD   = "#f1786c"   # scouting: weak spots / bad numbers (readable on navy)
+SCOUT_GOOD  = "#2bd1a4"   # scouting: strengths / good numbers
+SCOUT_NOTE  = "#a7b6c6"   # scouting: neutral notes
 FIELD_BG    = "#050a12"   # recessed input fields (clearly visible on cards)
 BTN_BG      = "#1e3350"   # secondary buttons (visible on DARK and CARD)
 BTN_HOV     = "#2a456a"   # secondary button hover
@@ -4706,6 +5195,10 @@ class App(tk.Tk):
         self._scout_source    = ""         # "lobby" / "champ select" / "in game"
         self._scout_glyphs:   dict = {}    # (glyph, px, color) → PhotoImage | False
         self._scout_banned:   list = []    # champ names already banned/locked this champ select
+        # client match history: gameId → digest inputs, kept for the whole run
+        # (finished games never change, and Ranked 5s meets the same players)
+        self._scout_mh_games: dict = {}    # gameId → (game, timeline)
+        self._scout_mh_sem = threading.BoundedSemaphore(4)
 
         # Dashboard state
         self._auto_switches: dict = {}   # key → ToggleSwitch
@@ -5747,23 +6240,81 @@ class App(tk.Tk):
     def _scout_fetch_worker(self, name, tag):
         key = (name, tag)
         try:
-            region = "na"
-            summ = self._detect_summoner()
-            if summ:
-                region = summ[2]
-            prof  = self._scout_profile(name, tag, region)
-            games = self._scout_matches(name, tag, region)
-            # tags are computed at render time (they depend on the champion
+            # 1. op.gg (rank, season pool) — shown as soon as it lands.
+            # Tags are computed at render time (they depend on the champion
             # the player is currently locked onto, which changes without a
-            # refetch) — the cache only holds the raw data
-            self._scout_cache[key] = {"prof": prof or {}, "games": games or [],
-                                      "ok": prof is not None}
-        except Exception as e:
-            _dbg(f"[scout] fetch {name}#{tag}: {e}")
-            self._scout_cache[key] = {"prof": {}, "games": [], "ok": False}
+            # refetch) — the cache only holds the raw data.
+            entry = {"prof": {}, "games": [], "ok": False, "deep": None}
+            try:
+                region = "na"
+                summ = self._detect_summoner()
+                if summ:
+                    region = summ[2]
+                prof  = self._scout_profile(name, tag, region)
+                games = self._scout_matches(name, tag, region)
+                entry.update(prof=prof or {}, games=games or [],
+                             ok=prof is not None)
+            except Exception as e:
+                _dbg(f"[scout] fetch {name}#{tag}: {e}")
+            self._scout_cache[key] = entry
+            self.after(0, self._render_scouting)
+            # 2. the slower, richer pass: game timelines from the League
+            # client — early deaths, lane diffs, throws (runs even when
+            # op.gg failed)
+            try:
+                entry["deep"] = self._scout_deep_fetch(name, tag)
+            except Exception as e:
+                entry["deep"] = []
+                _dbg(f"[scout] client history {name}#{tag}: {e}")
+            if entry["deep"]:
+                entry["ok"] = True
         finally:
             self._scout_fetching.discard(key)
             self.after(0, self._render_scouting)
+
+    def _scout_mh_get(self, ep, timeout=20, params=None):
+        lcu = self._lcu
+        if lcu is None:
+            return None
+        with self._scout_mh_sem:          # ≤ 4 history calls at once
+            r = lcu.get(ep, timeout=timeout, params=params)
+        return r.json() if r.status_code == 200 else None
+
+    def _scout_deep_fetch(self, name, tag):
+        """Digests of this player's last SCOUT_MH_GAMES Summoner's Rift games,
+        read from the League client (see _mh_digest). [] when the client is
+        closed or the player can't be found."""
+        if self._lcu is None:
+            return []
+        who = self._scout_mh_get("/lol-summoner/v1/alias/lookup", 10,
+                                 {"gameName": name, "tagLine": tag})
+        puuid = (who or {}).get("puuid")
+        if not puuid:
+            return []
+        lst = self._scout_mh_get(
+            f"/lol-match-history/v1/products/lol/{puuid}/matches"
+            f"?begIndex=0&endIndex={SCOUT_MH_SCAN - 1}", 30) or {}
+        games = [g for g in (lst.get("games") or {}).get("games") or []
+                 if _mh_scoutable(g)][:SCOUT_MH_GAMES]
+        out = []
+        for g in games:
+            gid = g.get("gameId")
+            pair = self._scout_mh_games.get(gid)
+            if pair is None:
+                full = self._scout_mh_get(f"/lol-match-history/v1/games/{gid}")
+                tl = self._scout_mh_get(
+                    f"/lol-match-history/v1/game-timelines/{gid}", 30)
+                if not full:
+                    continue
+                pair = (full, tl or {})
+                if len(self._scout_mh_games) > 150:
+                    self._scout_mh_games.clear()
+                self._scout_mh_games[gid] = pair
+            d = _mh_digest(pair[0], pair[1], puuid)
+            if d:
+                out.append(d)
+        _dbg(f"[scout] client history {name}#{tag}: {len(out)} games")
+        return out
 
     @staticmethod
     def _opgg_mcp(tool, args, timeout=25):
@@ -5870,6 +6421,7 @@ class App(tk.Tk):
                     "data.game_history[].participants[].stats.death",
                     "data.game_history[].participants[].stats.assist",
                     "data.game_history[].participants[].stats.minion_kill",
+                    "data.game_history[].participants[].stats.neutral_minion_kill",
                     "data.game_history[].participants[].stats.vision_wards_bought_in_game",
                     "data.game_history[].participants[].stats.largest_multi_kill",
                     "data.game_history[].participants[].stats.total_damage_dealt_to_champions",
@@ -5897,7 +6449,10 @@ class App(tk.Tk):
                     "k": int(st.get("kill") or 0),
                     "d": int(st.get("death") or 0),
                     "a": int(st.get("assist") or 0),
-                    "cs":    int(st.get("minion_kill") or 0),
+                    # lane minions + jungle camps — minion_kill alone made
+                    # every jungler read "allergic to minions" (2026-12-05)
+                    "cs":    int(st.get("minion_kill") or 0)
+                             + int(st.get("neutral_minion_kill") or 0),
                     "pinks": int(st.get("vision_wards_bought_in_game") or 0),
                     "multi": int(st.get("largest_multi_kill") or 0),
                     "dmg":   int(st.get("total_damage_dealt_to_champions") or 0),
@@ -5909,7 +6464,7 @@ class App(tk.Tk):
 
     # ── the tag engine ────────────────────────────────────────────────────────
     @staticmethod
-    def _scout_tags(prof, games, champ=None):
+    def _scout_tags(prof, games, champ=None, deep=False):
         """Porofessor-style tags: [(text, color)]. Pure function of the
         normalized profile + match list so it's easy to test. Every tag type
         carries its own unique leading glyph (rendered as a chip icon).
@@ -6001,7 +6556,9 @@ class App(tk.Tk):
             d = sum(g["d"] for g in games)
             a = sum(g["a"] for g in games)
             kda = (k + a) / max(1, d)
-            if kda >= 4.0:
+            if deep:
+                pass                         # the KDA tile covers it
+            elif kda >= 4.0:
                 tags.append((f"🧮 {kda:.1f} KDA — plays it clean", TEAL))
             elif kda < 1.5:
                 tags.append((f"⚔️ {kda:.1f} KDA — fights everything", RED))
@@ -6051,7 +6608,7 @@ class App(tk.Tk):
                 elif avg_pinks >= 2.5:
                     tags.append((f"👁 {avg_pinks:.1f} control wards/game", GREEN))
             # damage output per minute
-            if len(timed) >= 5 and main_pos != "SUPPORT":
+            if len(timed) >= 5 and main_pos != "SUPPORT" and not deep:
                 dpm = sum(g.get("dmg", 0) for g in timed) / \
                       max(1.0, sum(g["dur"] for g in timed) / 60.0)
                 if dpm >= 900:
@@ -6079,7 +6636,7 @@ class App(tk.Tk):
                           _ts(g).astimezone().hour < 5)
             if len(games) >= 8 and late / len(games) >= 0.5:
                 tags.append(("🌙 Night owl — queues after 10pm", MUTED))
-        elif not prof.get("tier"):
+        elif not prof.get("tier") and not deep:
             tags.append(("👻 No public history", MUTED))
         return tags
 
@@ -6215,14 +6772,14 @@ class App(tk.Tk):
                 shared = len(ids[ka] & ids[kb])
                 if shared >= 3:
                     out.setdefault(ka, []).append(
-                        (f"🤝 Queues with {kb[0]} — {shared} recent games", TEAL))
+                        (f"🤝 Duo with {kb[0]} ({shared} games)", MUTED))
                     out.setdefault(kb, []).append(
-                        (f"🤝 Queues with {ka[0]} — {shared} recent games", TEAL))
+                        (f"🤝 Duo with {ka[0]} ({shared} games)", MUTED))
         return out
 
     # ── rendering ─────────────────────────────────────────────────────────────
     def _scout_pool_line(self, data, limit=4):
-        """'Pool:  Ahri 54G 57% · Yone 42G 45% · …' from the season pool, or
+        """'Ahri 57% (54)   Yone 45% (42)   …' — win rate (games) from the season pool, or
         the recent-20 aggregation when no season data exists."""
         prof, games = data.get("prof") or {}, data.get("games") or []
         bits = []
@@ -6235,7 +6792,7 @@ class App(tk.Tk):
                     nm = f"#{c['id']}"
             total = c["play"]
             wr = c.get("win", 0) / max(1, total)
-            bits.append(f"{nm} {total}G {wr:.0%}")
+            bits.append(f"{nm} {wr:.0%} ({total})")
         if not bits and games:
             agg: dict = {}
             for g in games:
@@ -6244,35 +6801,8 @@ class App(tk.Tk):
                     gw[0] += 1
                     gw[1] += 1 if g["result"] == "WIN" else 0
             top = sorted(agg.items(), key=lambda kv: -kv[1][0])[:limit]
-            bits = [f"{nm} {n}G {w / max(1, n):.0%}" for nm, (n, w) in top]
-        return ("Pool:  " + "  ·  ".join(bits)) if bits else ""
-
-    def _scout_rank_line(self, prof, compact=False):
-        if not prof:
-            return "no data"
-        if prof.get("tier"):
-            tier = str(prof["tier"])
-            div  = prof.get("division")
-            lp   = prof.get("lp")
-            w, l = prof.get("wins", 0), prof.get("losses", 0)
-            short = {"PLATINUM": "Plat", "DIAMOND": "Dia",
-                     "GRANDMASTER": "GM", "CHALLENGER": "Chall"}
-            t = short.get(tier.upper(), tier.title()) if compact else tier.title()
-            bits = [t + (f" {div}" if div not in (None, "", 0) else "")]
-            if lp is not None:
-                bits.append(f"{lp} LP")
-            if w + l:
-                bits.append(f"{w / max(1, w + l):.0%} of {w + l}G" if compact
-                            else f"{w}W {l}L ({w / max(1, w + l):.0%})")
-            q = prof.get("queue", "")
-            if compact:
-                # Solo is the default assumption — only flag the odd queue out
-                return " · ".join(bits) + (f" [{q}]" if q and q != "Solo" else "")
-            return "  ·  ".join(bits) + (f"   [{q}]" if q else "")
-        lvl = prof.get("level")
-        if not lvl:
-            return "Unranked"
-        return f"Unranked · lvl {lvl}" if compact else f"Unranked · level {lvl}"
+            bits = [f"{nm} {w / max(1, n):.0%} ({n})" for nm, (n, w) in top]
+        return "   ".join(bits)
 
     def _scout_measure(self, text, font):
         """Pixel width of `text` in `font` (Font objects cached per spec)."""
@@ -6432,10 +6962,12 @@ class App(tk.Tk):
         if not p["ally"] and not compact:   # single-column view only
             tk.Label(row, text="ENEMY", bg=CARD, fg=RED,
                      font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 10))
-        disp = p["name"] + (f"  #{p['tag']}" if p["tag"] else "")
         name_fnt = ("Segoe UI", 10, "bold")
-        tk.Label(row, text=disp, bg=CARD, fg=WHITE,
+        tk.Label(row, text=p["name"], bg=CARD, fg=WHITE,
                  font=name_fnt).pack(side="left")
+        if p["tag"]:
+            tk.Label(row, text=f"#{p['tag']}", bg=CARD, fg=FAINT,
+                     font=FONT_HINT).pack(side="left", padx=(3, 0), pady=(2, 0))
 
         bottom_pad = 4
         if p.get("bot"):
@@ -6452,39 +6984,115 @@ class App(tk.Tk):
             tk.Frame(card, bg=CARD, height=bottom_pad, width=1).pack()
             return
 
-        rank_txt = self._scout_rank_line(data.get("prof"), compact=compact)
-        rank_fg  = GOLD if data.get("ok") else FAINT
-        rank_fnt = FONT_HINT if compact else FONT_SMALL
-        # Rank rides on the name line when both fit, else gets its own line.
-        if (self._scout_measure(disp, name_fnt) +
-                self._scout_measure(rank_txt, rank_fnt) + 16 <= inner_w):
-            tk.Label(row, text=rank_txt, bg=CARD, fg=rank_fg,
-                     font=rank_fnt).pack(side="right")
-        else:
-            tk.Label(card, text=rank_txt, bg=CARD, fg=rank_fg, font=rank_fnt,
-                     anchor="w").pack(fill="x", padx=px)
+        # rank on the right of the name: tier in gold, record muted
+        prof = data.get("prof") or {}
+        rank_main, rank_sub = self._scout_rank_parts(prof)
+        sub_fnt = FONT_HINT if compact else FONT_SMALL
+        if rank_sub:
+            tk.Label(row, text=rank_sub, bg=CARD, fg=MUTED,
+                     font=sub_fnt).pack(side="right", padx=(8, 0))
+        tk.Label(row, text=rank_main, bg=CARD,
+                 fg=GOLD if prof.get("tier") else MUTED,
+                 font=("Segoe UI", 9 if compact else 10, "bold")).pack(side="right")
 
-        # champion preferences: season pool first, else the recent 20
+        # what they play: champion, win rate (games)
         pool_txt = self._scout_pool_line(data, limit=3 if compact else 4)
         if pool_txt:
-            tk.Label(card, text=pool_txt, bg=CARD, fg=TEAL,
-                     font=FONT_HINT if compact else FONT_SMALL,
-                     anchor="w").pack(fill="x", padx=px, pady=(1, 0))
+            line = tk.Frame(card, bg=CARD)
+            line.pack(fill="x", padx=px, pady=(1, 0))
+            tk.Label(line, text="PLAYS", bg=CARD, fg=FAINT,
+                     font=("Segoe UI", 7, "bold")).pack(side="left", padx=(0, 6))
+            tk.Label(line, text=pool_txt, bg=CARD, fg=TEAL,
+                     font=sub_fnt, anchor="w").pack(side="left")
 
-        # duo/premade intel first — it must survive the compact row cap
-        own = self._scout_tags(data.get("prof"), data.get("games"),
-                               p.get("champ")) if data.get("ok") else []
-        tags = (duo.get((p["name"], p["tag"]), []) + own)[:9]
-        if tags:
-            self._scout_tag_flow(card, tags, inner_w, compact, px)
-        elif not data.get("ok"):
-            tk.Label(card, text="op.gg lookup failed for this player.",
-                     bg=CARD, fg=FAINT, font=FONT_SMALL,
-                     anchor="w").pack(fill="x", padx=px, pady=(2, bottom_pad))
-        else:
-            tk.Label(card, text="Nothing notable — suspiciously normal. 🕵️",
-                     bg=CARD, fg=FAINT, font=FONT_SMALL,
-                     anchor="w").pack(fill="x", padx=px, pady=(2, bottom_pad))
+        # the numbers: labelled tiles, green/red against the role's norm
+        stats = _scout_form_stats(data.get("deep"), compact=compact)
+        if stats:
+            strip = tk.Frame(card, bg=PANEL)
+            strip.pack(fill="x", padx=px, pady=(5, 3))
+            for i, (lab, val, mood) in enumerate(stats):
+                strip.columnconfigure(i, weight=1, uniform="tile")
+                cell = tk.Frame(strip, bg=PANEL)
+                cell.grid(row=0, column=i, sticky="nsew", pady=(3, 3))
+                tk.Label(cell, text=lab, bg=PANEL, fg=FAINT,
+                         font=("Segoe UI", 7, "bold")).pack()
+                tk.Label(cell, text=val, bg=PANEL,
+                         fg={"good": SCOUT_GOOD, "bad": SCOUT_BAD}.get(mood, WHITE),
+                         font=("Segoe UI", 9 if compact else 11, "bold")).pack()
+        elif data.get("deep") is None:
+            tk.Label(card, text="Reading their last 10 games from the League client…",
+                     bg=CARD, fg=FAINT, font=FONT_HINT,
+                     anchor="w").pack(fill="x", padx=px, pady=(3, 1))
+
+        # tags, grouped: weak spots → strengths → notes (duo last)
+        deep = data.get("deep") or []
+        cid = 0
+        if p.get("champ"):
+            try:
+                cid = int(self.ddragon.find_id(p["champ"]) or 0)
+            except Exception:
+                cid = 0
+        tags = _scout_deep_tags(deep, cid)
+        if data.get("prof") or data.get("games"):
+            tags += self._scout_tags(data.get("prof"), data.get("games"),
+                                     p.get("champ"), deep=len(deep) >= 4)
+        tags += duo.get((p["name"], p["tag"]), [])
+        # a plain-number tag that only repeats a tile is dropped (the tile is
+        # already green/red); trait tags like "Spectator" stay
+        tiles = {lab for lab, _v, _m in stats}
+        dupes = {g for lab, gs in _SCOUT_TILE_TAGS.items() if lab in tiles for g in gs}
+        tags = [t for t in tags if t[0].split(" ", 1)[0] not in dupes]
+        groups = _scout_group_tags(tags)
+        head_fnt = ("Segoe UI", 7, "bold")
+        rows_cfg = (("weak", "WEAK SPOTS", SCOUT_BAD, 2 if compact else 3),
+                    ("strong", "STRENGTHS", SCOUT_GOOD, 2),
+                    ("info", "NOTES", SCOUT_NOTE, 1))
+        head_w = max(self._scout_measure(t, head_fnt) for _, t, _, _ in rows_cfg) + 10
+        shown_any = False
+        for kind, title, color, rows in rows_cfg:
+            items = [(t, color) for t, _c in groups[kind]]
+            if not items:
+                continue
+            shown_any = True
+            grp = tk.Frame(card, bg=CARD)
+            grp.pack(fill="x", padx=px, pady=(1, 0))
+            head = tk.Frame(grp, bg=CARD, width=head_w, height=18)
+            head.pack(side="left", anchor="n", pady=(3, 0))
+            head.pack_propagate(False)
+            tk.Label(head, text=title, bg=CARD, fg=color, font=head_fnt,
+                     anchor="w").pack(fill="x")
+            self._scout_tag_flow(grp, items, inner_w - head_w, compact, 0,
+                                 max_rows=rows)
+        if not shown_any and data.get("deep") is not None:
+            msg = ("Lookup failed for this player (op.gg and client history)."
+                   if not data.get("ok") else
+                   "Nothing unusual — plays like a normal player for their role.")
+            tk.Label(card, text=msg, bg=CARD, fg=FAINT, font=FONT_SMALL,
+                     anchor="w").pack(fill="x", padx=px, pady=(2, 0))
+        tk.Frame(card, bg=CARD, height=bottom_pad, width=1).pack()
+
+    def _scout_rank_parts(self, prof):
+        """('Gold II · 41 LP', '44% WR · 109 games') — the second part is ''
+        when there's no ranked record."""
+        if not prof:
+            return "No data", ""
+        if prof.get("tier"):
+            tier = str(prof["tier"])
+            short = {"PLATINUM": "Plat", "DIAMOND": "Diamond", "GRANDMASTER": "GM",
+                     "CHALLENGER": "Challenger"}
+            div = prof.get("division")
+            main = short.get(tier.upper(), tier.title()) + \
+                (f" {div}" if div not in (None, "", 0) else "")
+            if prof.get("lp") is not None:
+                main += f" · {prof['lp']} LP"
+            w, l = int(prof.get("wins") or 0), int(prof.get("losses") or 0)
+            sub = f"{w / max(1, w + l):.0%} WR · {w + l} games" if w + l else ""
+            q = prof.get("queue", "")
+            if q and q != "Solo":
+                sub = (sub + f" · {q}") if sub else q
+            return main, sub
+        lvl = prof.get("level")
+        return "Unranked", (f"level {lvl}" if lvl else "")
 
     @staticmethod
     def _scout_emoji_split(txt):
@@ -6531,7 +7139,7 @@ class App(tk.Tk):
         self._scout_glyphs[key] = photo or False
         return photo
 
-    def _scout_tag_flow(self, card, tags, avail, compact, px):
+    def _scout_tag_flow(self, card, tags, avail, compact, px, max_rows=None):
         """Tag chips laid out left→right, wrapping to a new row when the next
         chip would spill past `avail`. Rows are capped (2 compact / 3 wide) so
         one chatty player can't stretch their card — the overflow collapses
@@ -6539,7 +7147,7 @@ class App(tk.Tk):
         fnt = FONT_HINT if compact else FONT_SMALL
         pad_x = 6 if compact else 8
         icon_px = 13 if compact else 15
-        max_rows = 2 if compact else 3
+        max_rows = max_rows or (2 if compact else 3)
         holder = tk.Frame(card, bg=CARD)
         holder.pack(fill="x", padx=px, pady=(2, 1))
         line, used, rows = None, 0, 0
@@ -6551,8 +7159,8 @@ class App(tk.Tk):
                      padx=pad_x, pady=1).pack(side="left", padx=(0, 5),
                                               pady=(0, 2))
         for i, (txt, color) in enumerate(tags):
-            if compact:
-                txt = txt.split(" — ")[0]   # keep the stat, drop the flavour
+            if compact:                     # keep the trait, drop the detail
+                txt = _re.sub(r" \([^)]*\)$", "", txt.split(" — ")[0])
             glyph, shown = self._scout_emoji_split(txt)
             icon = self._scout_glyph_image(glyph, icon_px, color) \
                 if glyph else None
