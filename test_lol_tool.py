@@ -7,7 +7,7 @@ Covers: config I/O, DDragon lookup, AutoEngine._best() pick logic,
 
 import sys, os, json, tempfile, unittest, types
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # ── Stub tkinter and all submodules (no display available in sandbox) ────────
 def _make_tk_module(name):
@@ -1490,7 +1490,7 @@ class TestClientHistoryScouting(unittest.TestCase):
     def test_tag_glyphs_do_not_clash_with_opgg_tags(self):
         import re
         src = Path(lol_tool.__file__).read_text(encoding="utf-8")
-        deep = src[src.index("def _scout_deep_tags"):src.index("# ── TFT")]
+        deep = src[src.index("def _scout_deep_tags"):src.index("# ── Automation engine")]
         opgg = src[src.index("def _scout_tags("):src.index("def _scout_current_bans")]
         glyph = lambda text: {m for m in re.findall(r'f?"(\S+) ', text)
                               if any(ord(c) > 0x2000 for c in m)}
@@ -1520,47 +1520,38 @@ class TestClientHistoryScouting(unittest.TestCase):
         self.assertEqual([t.split(" ")[0] for t, _ in g["strong"]], ["🥊", "📊", "🔥"])
         self.assertEqual([t.split(" ")[0] for t, _ in g["info"]], ["🤝"])
 
-    def test_card_puts_gameplay_first_and_duo_last(self):
-        from unittest.mock import patch
-        with patch.object(lol_tool.tk, "Label", MagicMock()),              patch.object(lol_tool.tk, "Frame", MagicMock()):
-            self._card_order()
-
-    def _card_order(self):
-        drawn = {}
-        class Host:
-            _scout_card = lol_tool.App._scout_card
-            _scout_tags = staticmethod(lol_tool.App._scout_tags)
-            def _scout_measure(self, t, f): return 10
-            _scout_rank_parts = lol_tool.App._scout_rank_parts
-            def _scout_pool_line(self, data, limit=4): return ""
-            def _scout_tag_flow(self, card, tags, avail, compact, px, max_rows=None):
-                drawn.setdefault("tags", []).extend(tags)
-        h = Host()
-        h.ddragon = MagicMock(); h.ddragon.find_id.return_value = 101
+    def test_card_model_puts_gameplay_first_and_duo_last(self):
+        dd = MagicMock()
+        dd.find_id_fuzzy.return_value = 101
         ds = self._digests(5, me=1, kills=[(120_000, 6, 1, []), (300_000, 6, 1, []),
                                            (500_000, 6, 1, [])])
-        h._scout_cache = {("Foe", "NA1"): {"prof": {"hot_streak": True}, "games": [],
-                                          "ok": True, "deep": ds}}
-        duo = {("Foe", "NA1"): [("🤝 Duo with Bob (4 games)", "m")]}
-        h._scout_card(MagicMock(), {"name": "Foe", "tag": "NA1", "ally": False,
-                                    "bot": False, "champ": "Champ101"},
-                      duo, 600, compact=False)
-        texts = [t for t, _ in drawn["tags"]]
-        self.assertTrue(texts[0].startswith("🎁 Gives first blood"))   # weak spots first
-        self.assertIn("🔥 Ranked hot streak", texts)
-        self.assertEqual(texts[-1], "🤝 Duo with Bob (4 games)")
-        self.assertTrue(any(t.startswith("📊 5W 0L") for t in texts))
-        labels = [c.kwargs.get("text", "") for c in lol_tool.tk.Label.call_args_list]
-        self.assertIn("LAST 5", labels)
-        self.assertIn("5W 0L", labels)
-        # still reading the client's history → says so where the tiles go
-        h._scout_cache[("Foe", "NA1")]["deep"] = None
-        drawn.clear()
-        lol_tool.tk.Label.reset_mock()
-        h._scout_card(MagicMock(), {"name": "Foe", "tag": "NA1", "ally": False,
-                                    "bot": False}, {}, 600, compact=False)
-        labels = [c.kwargs.get("text", "") for c in lol_tool.tk.Label.call_args_list]
-        self.assertTrue(any(str(t).startswith("Reading their last 10 games") for t in labels))
+        data = {"prof": {"hot_streak": True, "tier": "GOLD", "division": 2, "lp": 41,
+                         "wins": 30, "losses": 20},
+                "games": [], "ok": True, "deep": ds}
+        p = {"name": "Foe", "tag": "NA1", "ally": False, "bot": False, "champ": "Champ101",
+             "spells": [4, 11]}
+        c = lol_tool._scout_card_model(p, data, [("🤝 Duo with Bob (4 games)", "m")], dd,
+                                       lane="TOP")
+        text = {k: [t for t, _tile in v] for k, v in c["groups"].items()}
+        self.assertEqual(text["weak"][0].split(" (")[0], "🎁 Gives first blood")
+        self.assertIn("🔥 Ranked hot streak", text["strong"])
+        self.assertTrue(any(t.startswith("📊 5W 0L") for t in text["strong"]))
+        self.assertEqual(text["info"][-1], "🤝 Duo with Bob (4 games)")
+        self.assertEqual(c["form"], [True] * 5)               # the squares, not a tile
+        self.assertNotIn("LAST 5", [lab for lab, _v, _m in c["stats"]])
+        self.assertEqual((c["cid"], c["lane"], c["spells"]), (101, "TOP", [4, 11]))
+        self.assertEqual((c["rank"]["label"], c["rank"]["lp"]), ("Gold II", "41 LP"))
+        # the painter keeps the trait and drops the detail on smaller levels
+        from scout_paint import ScoutPainter
+        self.assertIn("🎁 Gives first blood",
+                      ScoutPainter(None)._tag_items(c, "weak", (), False))
+        # still reading the client's history → the card says so
+        c = lol_tool._scout_card_model(p, dict(data, deep=None), [], dd)
+        self.assertTrue(c["loading_deep"])
+        self.assertEqual(c["stats"], [])
+        # not fetched yet / a bot
+        self.assertEqual(lol_tool._scout_card_model(p, None)["state"], "fetching")
+        self.assertEqual(lol_tool._scout_card_model(dict(p, bot=True), None)["state"], "bot")
 
     def test_scoutable_filters(self):
         ok = {"mapId": 11, "queueId": 420, "gameDuration": 1500}
@@ -1609,6 +1600,421 @@ class TestClientHistoryScouting(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# The painted Scouting page (scout_paint) — lanes, the page picture, and the
+# in-game hold: new player data only during the loading screen.
+class _FreezeHost:
+    """Enough of App for the render queue and the loading-screen hold."""
+    _render_scouting     = lol_tool.App._render_scouting
+    _scout_check_loading = lol_tool.App._scout_check_loading
+    _scout_unfreeze      = lol_tool.App._scout_unfreeze
+    _scout_view_cache    = lol_tool.App._scout_view_cache
+    _scout_copy_cache    = lol_tool.App._scout_copy_cache
+    _scout_pending       = lol_tool.App._scout_pending
+    _scout_force_refresh = lol_tool.App._scout_force_refresh
+
+    def __init__(self, loaded=False):
+        self.loaded = loaded
+        self.scheduled = []
+        self.kicked = []
+        self._scout_canvas = object()
+        self._scout_render_job = None
+        self._scout_frozen = False
+        self._scout_snapshot = None
+        self._scout_saw_loading = False
+        self._scout_source = "in game"
+        self._scout_assets = None
+        self._scout_roster = [{"name": "A", "tag": "1", "ally": True},
+                              {"name": "B", "tag": "2", "ally": False}]
+        self._scout_cache = {("A", "1"): {"prof": {}, "deep": []},
+                             ("B", "2"): {"prof": {}, "deep": []}}
+
+    def _scout_game_loaded(self):
+        return self.loaded
+
+    def _scout_kick_fetch(self, name, tag):
+        self.kicked.append(name)
+
+    def _scout_paint_kick(self):
+        pass
+
+    def after(self, ms, fn=None):
+        self.scheduled.append(fn)
+        return "job"
+
+
+class TestPaintedScouting(unittest.TestCase):
+
+    # ── lanes ──
+    def test_lanes_follow_riot_positions(self):
+        hints = [{"pos": p} for p in ("UTILITY", "TOP", "BOTTOM", "JUNGLE", "MIDDLE")]
+        self.assertEqual(lol_tool._scout_assign_lanes(hints),
+                         ["UTILITY", "TOP", "BOTTOM", "JUNGLE", "MIDDLE"])
+
+    def test_lanes_worked_out_without_positions(self):
+        hints = [{"spells": [4, 14], "roles": {"MIDDLE": 1.0}},
+                 {"spells": [4, 7], "classes": ["Marksman"]},
+                 {"spells": [4, 11], "classes": ["Fighter"]},     # smite wins
+                 {"spells": [4, 3], "classes": ["Support"]},
+                 {"spells": [4, 12], "classes": ["Fighter"]}]
+        self.assertEqual(lol_tool._scout_assign_lanes(hints),
+                         ["MIDDLE", "BOTTOM", "JUNGLE", "UTILITY", "TOP"])
+        self.assertEqual(lol_tool._scout_assign_lanes([{}, {}]), [None, None])
+        self.assertEqual(lol_tool._scout_assign_lanes([]), [])
+
+    def test_role_shares_from_history(self):
+        data = {"deep": [{"role": "MIDDLE", "champ_id": 7}] * 3 + [{"role": "TOP", "champ_id": 1}],
+                "games": [{"pos": "MID", "champ": "LeBlanc"}, {"pos": "ADC", "champ": "Jinx"}]}
+        roles, croles = lol_tool._scout_role_shares(data, cid=7, champ_name="LeBlanc")
+        self.assertAlmostEqual(roles["MIDDLE"], 3.5 / 5)
+        self.assertAlmostEqual(roles["BOTTOM"], 0.5 / 5)
+        self.assertAlmostEqual(croles["MIDDLE"], 1.0)
+
+    def test_avg_rank_and_rank_corner(self):
+        self.assertEqual(lol_tool._scout_avg_rank(
+            [{"tier": "GOLD", "division": 2}, {"tier": "PLATINUM", "division": "IV"}, {}]),
+            "avg Gold I")
+        self.assertEqual(lol_tool._scout_avg_rank([{"tier": "MASTER"}]), "avg Master")
+        self.assertEqual(lol_tool._scout_avg_rank([{}]), "")
+        r = lol_tool._scout_rank_model({"tier": "MASTER", "division": 1, "lp": 120,
+                                        "wins": 60, "losses": 40})
+        self.assertEqual((r["label"], r["lp"], r["sub_short"]), ("Master", "120 LP", "60% WR · 100g"))
+        self.assertEqual(lol_tool._scout_rank_model({"level": 40})["label"], "Unranked")
+
+    # ── the picture ──
+    def _card(self, name, ally, lane, **kw):
+        c = {"name": name, "tag": "NA1", "ally": ally, "me": False, "bot": False,
+             "lane": lane, "spells": [4, 11], "state": "ready", "cid": 0,
+             "champ_note": "", "rank": {"tier": "GOLD", "label": "Gold II", "lp": "41 LP",
+                                        "sub": "52% WR · 80 games", "sub_short": "52% WR · 80g"},
+             "pool": [{"cid": 0, "name": "Ahri", "wr": 0.6, "games": 20}],
+             "form": [True, False, True], "loading_deep": False,
+             "stats": [("KDA", "3.1", "good"), ("DEATHS <10M", "2.0", "bad")],
+             "groups": {"weak": ["🎁 Gives first blood"], "strong": ["🛡 Hard to kill"],
+                        "info": ["🤝 Duo with Bob"]}}
+        c.update(kw)
+        return c
+
+    def test_page_paints_every_mode(self):
+        from scout_paint import ScoutPainter
+        sp = ScoutPainter(None)
+        rows = [(self._card(f"A{i}", True, l), self._card(f"E{i}", False, l), l)
+                for i, l in enumerate(lol_tool.SCOUT_LANES)]
+        teams = sp.page({"width": 900, "mode": "teams", "rows": rows,
+                         "teams": {"ally": "avg Gold II", "enemy": ""}})
+        self.assertEqual((teams.mode, teams.width), ("RGB", 900))
+        one = sp.page({"width": 900, "mode": "teams", "rows": rows[:1]})
+        self.assertGreater(teams.height, one.height * 3)
+        lst = sp.page({"width": 700, "mode": "list",
+                       "cards": [self._card("Me", True, "MIDDLE", me=True),
+                                 self._card("Bot", True, None, bot=True, state="bot"),
+                                 self._card("New", True, None, state="fetching")],
+                       "bans": {"items": [{"cid": 0, "name": "Zed", "frac": 1.0,
+                                           "why": "Foe plays him 40% of games"}],
+                                "note": "weighted", "empty": ""},
+                       "hint": None})
+        self.assertEqual(lst.width, 700)
+        empty = sp.page({"width": 640, "mode": "empty", "empty": "Nobody to scout yet."})
+        self.assertEqual(empty.width, 640)
+        # the same card is painted once and reused
+        c = self._card("A", True, "TOP")
+        self.assertIs(sp.card(c, 400), sp.card(dict(c), 400))
+        for lane in lol_tool.SCOUT_LANES:
+            self.assertIsNotNone(sp.lane_icon(lane, 24).getbbox())
+
+    def test_page_fits_the_window_without_scrolling(self):
+        from scout_paint import ScoutPainter, MAX_LEVEL
+        sp = ScoutPainter(None)
+        many = {"weak": ["🎁 Gives first blood", "💀 Dies early", "🎯 Gets solo-killed"],
+                "strong": ["🛡 Hard to kill", "🌾 Farms well"],
+                "info": ["🤝 Duo with Bob", "🌙 Night owl"]}
+        rows = [(self._card(f"A{i}", True, l, groups=many),
+                 self._card(f"E{i}", False, l, groups=many), l)
+                for i, l in enumerate(lol_tool.SCOUT_LANES)]
+        levels = []
+        for W, H in ((660, 480), (1680, 830), (2320, 1190)):
+            m = {"width": W, "height": H, "mode": "teams", "rows": rows}
+            lv = sp.fit_level(m, W, H)
+            levels.append(lv)
+            img = sp.page(m)
+            self.assertEqual(img.size, (W, H))          # fills the canvas, never taller
+        self.assertEqual(levels, sorted(levels))        # more room → more detail
+        self.assertLess(levels[0], levels[-1])
+        self.assertLessEqual(levels[-1], MAX_LEVEL)
+        # a window too small for even the leanest level still paints (level 0)
+        tiny = {"width": 500, "height": 150, "mode": "teams", "rows": rows}
+        self.assertEqual(sp.fit_level(tiny, 500, 150), 0)
+        self.assertGreater(sp.page(tiny).height, 150)
+        # no height known yet → full detail
+        self.assertEqual(sp.fit_level({"width": 900, "mode": "teams", "rows": rows}, 900, 0),
+                         MAX_LEVEL)
+
+    # ── the loading-screen hold ──
+    def test_page_freezes_when_the_loading_screen_ends(self):
+        h = _FreezeHost(loaded=False)
+        h._scout_check_loading()                       # loading screen showing
+        self.assertTrue(h._scout_saw_loading)
+        self.assertFalse(h._scout_frozen)
+        h.loaded = True
+        h._scout_check_loading()
+        self.assertTrue(h._scout_frozen)
+        # data that lands after the loading screen stays off the page
+        h._scout_cache[("B", "2")]["deep"] = ["late"]
+        self.assertEqual(h._scout_view_cache()[("B", "2")]["deep"], [])
+        h.scheduled.clear()
+        h._render_scouting()                           # a fetch finishing
+        self.assertEqual(h.scheduled, [])
+        h._render_scouting(force=True)                 # resize / Refresh
+        self.assertEqual(len(h.scheduled), 1)
+        # Refresh in game shows what arrived since, without refetching
+        h._scout_render_job = None
+        h._scout_force_refresh()
+        self.assertEqual(h._scout_view_cache()[("B", "2")]["deep"], ["late"])
+        self.assertEqual(h.kicked, [])
+        # game over → live again
+        h._scout_unfreeze()
+        self.assertFalse(h._scout_frozen)
+        self.assertIs(h._scout_view_cache(), h._scout_cache)
+
+    def test_started_mid_game_fills_once_then_holds(self):
+        h = _FreezeHost(loaded=True)                   # loading screen missed
+        h._scout_cache[("B", "2")]["deep"] = None       # still arriving
+        h._scout_check_loading()
+        self.assertFalse(h._scout_frozen)
+        h._scout_cache[("B", "2")]["deep"] = []
+        h._scout_check_loading()
+        self.assertTrue(h._scout_frozen)
+
+    # ── rosters carry lanes and spells ──
+    def test_rosters_carry_position_and_spells(self):
+        host = _ScoutHost({
+            "/lol-champ-select/v1/session": {
+                "myTeam": [{"summonerId": 1, "championId": 22, "assignedPosition": "middle",
+                            "spell1Id": 4, "spell2Id": 14}],
+                "theirTeam": []},
+            "/lol-summoner/v1/summoners/1": {"gameName": "Me", "tagLine": "NA1"}})
+        p = host._scout_champselect_roster()[0]
+        self.assertEqual((p["pos"], p["spells"], p["cid"]), ("middle", [4, 14], 22))
+
+        class InGame(_ScoutHost):
+            _scout_ingame_roster = lol_tool.App._scout_ingame_roster
+        host = InGame({
+            "/lol-gameflow/v1/session": {"gameData": {
+                "teamOne": [{"summonerId": 1, "puuid": "p1", "selectedPosition": "JUNGLE",
+                             "championId": 64}],
+                "teamTwo": [{"summonerId": 2, "puuid": "p2", "selectedPosition": "TOP",
+                             "championId": 58}],
+                "playerChampionSelections": [
+                    {"puuid": "p1", "championId": 64, "spell1Id": 4, "spell2Id": 11},
+                    {"puuid": "p2", "championId": 58, "spell1Id": 12, "spell2Id": 4}]}},
+            "/lol-summoner/v1/current-summoner": {"summonerId": 1},
+            "/lol-summoner/v1/summoners/1": {"gameName": "Me", "tagLine": "NA1"},
+            "/lol-summoner/v1/summoners/2": {"gameName": "Foe", "tagLine": "NA1"}})
+        got = {p["name"]: (p["ally"], p["pos"], p["spells"], p["cid"])
+               for p in host._scout_ingame_roster()}
+        self.assertEqual(got, {"Me": (True, "JUNGLE", [4, 11], 64),
+                               "Foe": (False, "TOP", [12, 4], 58)})
+
+
+class _GoldHost:
+    """Enough of App for the gold panel's model."""
+    _gold_model      = lol_tool.App._gold_model
+    _gold_lane_hint  = lol_tool.App._gold_lane_hint
+    _scout_copy_cache = lol_tool.App._scout_copy_cache
+
+    def __init__(self, costs):
+        self._gold_lanes_key, self._gold_lanes = None, {}
+        self._scout_cache = {}
+        dd = MagicMock()
+        dd.find_id_fuzzy.return_value = None
+        dd.tags.return_value = []
+        dd.item_costs.return_value = costs
+        self.ddragon = dd
+
+
+def _live(name, champ, team, pos="", items=(), spells=("Flash", "Ignite")):
+    return {"riotId": f"{name}#NA1", "riotIdGameName": name, "riotIdTagLine": "NA1",
+            "championName": champ, "team": team, "position": pos, "level": 9,
+            "items": [{"itemID": i, "count": n, "price": p} for i, n, p in items],
+            "summonerSpells": {"summonerSpellOne": {"displayName": spells[0]},
+                               "summonerSpellTwo": {"displayName": spells[1]}}}
+
+
+class TestGoldDiff(unittest.TestCase):
+    COSTS = {3078: 3333, 1055: 450, 2055: 75, 3340: 0, 6692: 3100}
+
+    def test_item_gold_full_cost_times_stack(self):
+        import gold_overlay as go
+        p = {"items": [{"itemID": 3078, "count": 1, "price": 400},     # combine price ignored
+                       {"itemID": 1055, "count": 2, "price": 450},     # a stack counts twice
+                       {"itemID": 2055, "count": 2, "price": 75,       # control wards and
+                        "consumable": True},                           # potions don't count
+                       {"itemID": 2003, "count": 3, "price": 50, "consumable": True},
+                       {"itemID": 3340, "count": 1, "price": 0},       # trinket
+                       {"itemID": 9999, "count": 1, "price": 1200}]}   # unknown → game's price
+        self.assertEqual(go.item_gold(p, self.COSTS), 3333 + 900 + 0 + 1200)
+        self.assertEqual(go.item_gold({}, self.COSTS), 0)
+        self.assertEqual(go.item_gold(p, {}), 400 + 900 + 0 + 1200)
+
+    def test_gold_labels(self):
+        import gold_overlay as go
+        self.assertEqual(go.fmt_gold(12345), "12.3k")
+        self.assertEqual(go.fmt_gold(850), "850")
+        self.assertEqual(go.fmt_gold(1200, sign=True), "+1.2k")
+        self.assertEqual(go.fmt_gold(-300, sign=True), "-300")
+        self.assertEqual(go.fmt_gold(0, sign=True), "0")
+
+    def test_rows_pair_lane_opponents_from_my_side(self):
+        import gold_overlay as go
+        players = [_live("Me", "Ahri", "CHAOS", "MIDDLE", [(6692, 1, 0)]),
+                   _live("Top", "Darius", "CHAOS", "TOP", [(1055, 1, 0)]),
+                   _live("Foe", "Zed", "ORDER", "MIDDLE", [(3078, 1, 0)]),
+                   _live("FoeTop", "Garen", "ORDER", "TOP", [(1055, 1, 0), (2055, 2, 0)])]
+        lanes = {go.riot_id(p): p["position"] for p in players}
+        m = go.build_model(players, "Me#NA1", self.COSTS, lanes)
+        self.assertEqual([r["lane"] for r in m["rows"]], ["TOP", "MIDDLE"])
+        top, mid = m["rows"]
+        self.assertEqual((mid["ally"]["champ"], mid["enemy"]["champ"]), ("Ahri", "Zed"))
+        self.assertTrue(mid["ally"]["me"])
+        self.assertEqual(mid["diff"], 3100 - 3333)          # I'm behind my laner
+        self.assertEqual(top["diff"], 450 - 600)
+        self.assertEqual((m["ally_total"], m["enemy_total"]), (3550, 3933))
+        self.assertEqual(m["diff"], 3550 - 3933)
+        # spectating / unknown me → ORDER is the left side
+        self.assertEqual(go.my_team(players, ""), "ORDER")
+
+    def test_without_lanes_pairs_by_gold_rank(self):
+        import gold_overlay as go
+        players = [_live("A", "Ahri", "ORDER", items=[(1055, 1, 0)]),
+                   _live("B", "Jinx", "ORDER", items=[(6692, 1, 0)]),
+                   _live("C", "Zed", "CHAOS", items=[(3078, 1, 0)])]
+        m = go.build_model(players, "A#NA1", self.COSTS, {}, pair_by_lane=False)
+        self.assertEqual([(r["ally"] or {}).get("champ") for r in m["rows"]], ["Jinx", "Ahri"])
+        self.assertEqual(m["rows"][0]["enemy"]["champ"], "Zed")
+        self.assertIsNone(m["rows"][1]["enemy"])
+        self.assertEqual(m["rows"][1]["diff"], 450)
+
+    def test_spell_ids_from_live_names(self):
+        import gold_overlay as go
+        p = {"summonerSpells": {
+            "summonerSpellOne": {"displayName": "Flash",
+                                 "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName"},
+            "summonerSpellTwo": {"displayName": "Unleashed Smite",
+                                 "rawDisplayName": "GeneratedTip_SummonerSpell_S5_SummonerSmiteDuel_DisplayName"}}}
+        self.assertEqual(go.spell_ids(p, lol_tool.SPELL_IMG), [4, 11])
+        p = {"summonerSpells": {"summonerSpellOne": {"displayName": "Teleport"},
+                                "summonerSpellTwo": {"displayName": "Ignite"}}}
+        self.assertEqual(go.spell_ids(p, lol_tool.SPELL_IMG), [12])   # Ignite is 'Dot'
+
+    def test_lanes_without_positions_follow_smite(self):
+        host = _GoldHost(self.COSTS)
+        players = [_live("Me", "Ahri", "ORDER", items=[(1055, 1, 0)]),
+                   _live("Jg", "Vi", "ORDER", items=[(6692, 1, 0)], spells=("Smite", "Flash")),
+                   _live("Foe", "Zed", "CHAOS", items=[(3078, 1, 0)]),
+                   _live("FoeJg", "Lee Sin", "CHAOS", spells=("Flash", "Smite"))]
+        m = host._gold_model({"allPlayers": players, "activePlayer": {"riotId": "Me#NA1"},
+                              "gameData": {"mapNumber": 11}})
+        jg = next(r for r in m["rows"] if r["lane"] == "JUNGLE")
+        self.assertEqual((jg["ally"]["champ"], jg["enemy"]["champ"]), ("Vi", "Lee Sin"))
+        # positions win over everything else
+        players[0]["position"], players[2]["position"] = "TOP", "TOP"
+        m = host._gold_model({"allPlayers": players, "activePlayer": {"riotId": "Me#NA1"},
+                              "gameData": {"mapNumber": 11}})
+        top = next(r for r in m["rows"] if r["lane"] == "TOP")
+        self.assertEqual((top["ally"]["champ"], top["enemy"]["champ"]), ("Ahri", "Zed"))
+        # ARAM: no lanes, pairs by gold; Arena: nothing to compare
+        m = host._gold_model({"allPlayers": players, "gameData": {"mapNumber": 12}})
+        self.assertIsNone(m["rows"][0]["lane"])
+        self.assertIsNone(host._gold_model({"allPlayers": players,
+                                            "gameData": {"mapNumber": 30}}))
+
+    def test_arrow_points_at_the_bigger_spender_on_the_board(self):
+        import gold_overlay as go
+        # the board has blue side (ORDER) on the left, whichever side we are
+        self.assertTrue(go.points_left(500, "ORDER"))     # we're ahead, we're left
+        self.assertFalse(go.points_left(-500, "ORDER"))
+        self.assertFalse(go.points_left(500, "CHAOS"))    # we're ahead, we're right
+        self.assertTrue(go.points_left(-500, "CHAOS"))
+
+    def test_colour_runs_red_through_grey_to_green(self):
+        import gold_overlay as go
+        red, grey, green = go.tone(-9999), go.tone(0), go.tone(9999)
+        self.assertGreater(red[0], red[1])                 # red
+        self.assertGreater(green[1], green[0])             # green
+        self.assertEqual(grey, (160, 155, 140))       # League's grey-gold
+        # deeper the bigger the gap
+        g = [go.tone(v)[1] - go.tone(v)[0] for v in (0, 500, 1200, 2500)]
+        self.assertEqual(g, sorted(g))
+        r = [go.tone(-v)[0] - go.tone(-v)[1] for v in (0, 500, 1200, 2500)]
+        self.assertEqual(r, sorted(r))
+
+    def test_badges_sit_in_their_lane_rows(self):
+        import gold_overlay as go
+        players = [_live(f"A{i}", "Ahri", "CHAOS", lane, [(1055, 1, 0)])
+                   for i, lane in enumerate(go.LANES)] + \
+                  [_live(f"E{i}", "Zed", "ORDER", lane, [(6692, 1, 0)])
+                   for i, lane in enumerate(go.LANES)]
+        lanes = {go.riot_id(p): p["position"] for p in players}
+        m = go.build_model(players, "A2#NA1", self.COSTS, lanes)
+        self.assertEqual(m["side"], "CHAOS")
+        bp = go.BoardPainter(None, 1.0)
+        pic, ox, oy = bp.column(m, 100)
+        self.assertEqual(pic.mode, "RGBA")
+        body, bh = bp.sizes(100)
+        tip = bp.tip(bh)
+        self.assertEqual(ox, pic.width // 2)
+        self.assertLess(bh, 30)
+        for i in range(5):     # in the band along the top of each row, clear of the icons
+            y = oy + int(i * 100 + 100 * go.BAND)
+            self.assertGreater(pic.getpixel((ox, y))[3], 150)
+            self.assertEqual(pic.getpixel((ox, oy + i * 100 + 60))[3], 0)
+        # the team badge sits above the divider's top (under the kill counter)
+        self.assertGreater(pic.getpixel((ox, oy - int(100 * go.TEAM_UP)))[3], 150)
+        self.assertEqual(pic.getpixel((ox, pic.height - 1))[3], 0)
+        # we're behind and the enemy (ORDER) is on the left: the box is centred
+        # on the divider and only the tip sticks out, to the left
+        y = oy + int(100 * go.BAND)
+        self.assertGreater(pic.getpixel((ox - body // 2 - tip // 2, y))[3], 100)   # tip
+        self.assertEqual(pic.getpixel((ox + body // 2 + tip // 2, y))[3], 0)       # nothing right
+        self.assertGreater(pic.getpixel((ox + body // 2 - 2, y))[3], 150)          # box edge
+
+    def test_finds_the_scoreboard_divider(self):
+        import gold_overlay as go
+        from PIL import Image, ImageDraw
+        strip = Image.new("RGB", (41, 900), (14, 16, 20))
+        d = ImageDraw.Draw(strip)
+        d.line((20, 250, 20, 650), fill=(58, 38, 28), width=3)     # the divider
+        for y in (330, 410, 490, 570):                              # row lines cross it
+            d.line((0, y, 40, y), fill=(40, 44, 52), width=2)
+        d.line((5, 100, 5, 130), fill=(90, 90, 90), width=2)        # a short stray line
+        x, top, bottom = go.find_divider(strip, 200)
+        self.assertLessEqual(abs(x - 20), 1)          # on the 3-px line
+        self.assertLessEqual(abs(top - 250), 2)
+        self.assertLessEqual(abs(bottom - 650), 2)
+        self.assertIsNone(go.find_divider(strip, 500))              # too short → not it
+        self.assertIsNone(go.find_divider(Image.new("RGB", (41, 900), (20, 20, 20)), 100))
+        # placement from a found divider, else the fallback fractions
+        self.assertEqual(go.board_in((0, 0, 2560, 1440), (1280, 410, 920)), (1280, 410, 102.0))
+        cx, top, row = go.board_in((0, 0, 1920, 1080))
+        self.assertEqual((cx, top, round(row)), (960, 347, 113))
+
+    def test_tab_is_a_bindable_key(self):
+        self.assertEqual(lol_tool._overlay_parse_combo("Tab"), ([], 0x09))
+        self.assertEqual(lol_tool.DEFAULT_CONFIG["goldDiffKey"], "Tab")
+
+    def test_overlay_toggle_is_on_by_default_and_syncs(self):
+        self.assertIs(lol_tool.DEFAULT_CONFIG["goldDiffEnabled"], True)
+        host = MagicMock()
+        host.cfg = {"goldDiffEnabled": True}
+        host._gold_diff_var.get.return_value = True
+        with patch.object(lol_tool, "save_config") as saved:
+            lol_tool.App._set_gold_overlay(host, False)     # e.g. from the tray
+        self.assertIs(host.cfg["goldDiffEnabled"], False)
+        saved.assert_called_once_with(host.cfg)
+        host._gold_diff_var.set.assert_called_once_with(False)   # checkbox follows
+        host._tray.update_menu.assert_called_once()              # tray tick follows
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
     suite  = unittest.TestSuite()
@@ -1633,6 +2039,8 @@ if __name__ == "__main__":
         TestScoutBanPlan,
         TestSequentialBansReplay,
         TestClientHistoryScouting,
+        TestPaintedScouting,
+        TestGoldDiff,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

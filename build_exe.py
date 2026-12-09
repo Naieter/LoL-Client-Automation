@@ -39,6 +39,9 @@ subprocess.check_call([
     "--hidden-import", "PIL.Image",
     "--hidden-import", "PIL.ImageDraw",
     "--hidden-import", "PIL.ImageTk",
+    "--hidden-import", "scout_paint",          # the painted Scouting page
+    "--hidden-import", "gold_overlay",         # the in-game spent-gold panel
+    "--paths", here,
     "--hidden-import", "pygame",
     "--hidden-import", "pygame.mixer",
     os.path.join(here, "lol_tool.py"),

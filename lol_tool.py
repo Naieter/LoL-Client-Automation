@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.25.0"
+APP_VERSION = "1.26.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -210,6 +210,10 @@ DEFAULT_CONFIG = {
     "buildOverlayX":        None,      # saved build overlay screen position (None = default)
     "buildOverlayY":        None,
     "buildOverlayAutoShow": False,     # pop the build overlay up when the game starts
+    "goldDiffEnabled": True,   # in game: spent gold vs lane opponents while the key is held
+    "goldDiffKey":     "Tab",  # League's scoreboard key
+    "goldDiffBoards":  {},     # "WxH" window → [divider x, first-row top, row height]
+    "goldDiffSize":    1.0,    # panel size multiplier
     "autoBanScouting": True,   # Ranked 5s: ban from the scouting suggestions first
     "spellKeyD": 0,   # summoner spell id that always goes on D when imported (0 = any)
     "spellKeyF": 0,   # summoner spell id that always goes on F when imported (0 = any)
@@ -715,12 +719,14 @@ class DDragon:
         """Build fresh lookup tables, then swap them in at once, so threads
         reading names mid-load never see a half-filled table."""
         id_to_name, name_to_id, id_to_key, norm_to_id = {}, {}, {}, {}
+        id_to_tags = {}
         for champ in data.values():
             cid  = int(champ["key"])
             name = champ["name"]
             id_to_name[cid] = name
             name_to_id[name.lower()] = cid
             id_to_key[cid] = champ["id"]   # e.g. "MissFortune", "DrMundo"
+            id_to_tags[cid] = list(champ.get("tags") or [])   # ["Marksman", ...]
             # Fuzzy index: strip spaces/punctuation so op.gg's varied name
             # formats ("Miss Fortune", "MissFortune", "Cho'Gath"/"Chogath",
             # "Dr. Mundo") all resolve to the right id.
@@ -728,6 +734,7 @@ class DDragon:
             norm_to_id[self._norm(champ["id"])] = cid
         self._name_to_id, self._id_to_key, self._norm_to_id = \
             name_to_id, id_to_key, norm_to_id
+        self._id_to_tags = id_to_tags
         self._id_to_name = id_to_name     # last: all_ids() going truthy = ready
         if ver:
             self._version = ver
@@ -743,17 +750,27 @@ class DDragon:
             return cid
         return self._norm_to_id.get(self._norm(name))
 
-    def icon_file(self, champ_id: int):
+    def tags(self, champ_id) -> list:
+        """DDragon's class tags for a champion, main one first (["Marksman"])."""
+        try:
+            return list(getattr(self, "_id_to_tags", {}).get(int(champ_id), []))
+        except (TypeError, ValueError):
+            return []
+
+    def icon_file(self, champ_id: int, download: bool = True):
         """Local cached path to a champion's square icon PNG, downloading it
-        once if needed. Returns None if unavailable (no data / no network)."""
+        once if needed. Returns None if unavailable (no data / no network).
+        download=False only looks on disk (safe on any thread, never waits)."""
         key = self._id_to_key.get(int(champ_id))
         if not key or not self._version:
             return None
         try:
-            self._icon_dir.mkdir(parents=True, exist_ok=True)
             path = self._icon_dir / f"{champ_id}.png"
             if path.exists() and path.stat().st_size > 0:
                 return path
+            if not download:
+                return None
+            self._icon_dir.mkdir(parents=True, exist_ok=True)
             url = f"{DDRAGON_URL}/cdn/{self._version}/img/champion/{key}.png"
             r = requests.get(url, timeout=8)
             if r.status_code == 200:
@@ -763,22 +780,50 @@ class DDragon:
             pass
         return None
 
-    def spell_icon_file(self, spell_id: int):
+    def spell_icon_file(self, spell_id: int, download: bool = True):
         """Local cached path to a summoner spell's icon PNG, downloading it once
         if needed. Returns None if unavailable (unknown spell / no network)."""
         img = SPELL_IMG.get(int(spell_id))
         if not img or not self._version:
             return None
         try:
-            self._icon_dir.mkdir(parents=True, exist_ok=True)
             path = self._icon_dir / f"spell_{int(spell_id)}.png"
             if path.exists() and path.stat().st_size > 0:
                 return path
+            if not download:
+                return None
+            self._icon_dir.mkdir(parents=True, exist_ok=True)
             url = f"{DDRAGON_URL}/cdn/{self._version}/img/spell/{img}.png"
             r = requests.get(url, timeout=8)
             if r.status_code == 200:
                 path.write_bytes(r.content)
                 return path
+        except Exception:
+            pass
+        return None
+
+    def splash_file(self, champ_id: int, download: bool = True):
+        """Local cached path to a champion's centred splash art (the backdrop
+        of a scouting card), downloading it once. None if unavailable."""
+        try:
+            key = self._id_to_key.get(int(champ_id))
+        except (TypeError, ValueError):
+            return None
+        if not key:
+            return None
+        try:
+            path = self._icon_dir / f"splash_{int(champ_id)}.jpg"
+            if path.exists() and path.stat().st_size > 0:
+                return path
+            if not download:
+                return None
+            self._icon_dir.mkdir(parents=True, exist_ok=True)
+            for kind in ("centered", "splash"):
+                r = requests.get(f"{DDRAGON_URL}/cdn/img/champion/{kind}/{key}_0.jpg",
+                                 timeout=10)
+                if r.status_code == 200 and r.content:
+                    path.write_bytes(r.content)
+                    return path
         except Exception:
             pass
         return None
@@ -805,6 +850,35 @@ class DDragon:
         except Exception:
             pass
         return None
+
+    def item_costs(self) -> dict:
+        """{item id: full gold cost} from DDragon's item.json (the gold an
+        item stands for, components included). Downloaded once per patch and
+        kept on disk; {} when neither is available."""
+        if getattr(self, "_item_costs", None):
+            return self._item_costs
+        path = CONFIG_DIR / "ddragon_items.json"
+        costs, ver = {}, self._version
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if cached.get("costs") and (not ver or cached.get("version") == ver):
+                costs = {int(k): int(v) for k, v in cached["costs"].items()}
+        except Exception:
+            pass
+        if not costs and ver:
+            try:
+                data = requests.get(f"{DDRAGON_URL}/cdn/{ver}/data/en_US/item.json",
+                                    timeout=10).json()["data"]
+                costs = {int(k): int((v.get("gold") or {}).get("total") or 0)
+                         for k, v in data.items() if str(k).isdigit()}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"version": ver, "costs": costs}),
+                                encoding="utf-8")
+            except Exception as e:
+                _dbg(f"[DDragon] item costs: {e}")
+        if costs:
+            self._item_costs = costs
+        return costs
 
     def name(self, champ_id: int) -> str:
         return self._id_to_name.get(int(champ_id), str(champ_id))
@@ -1374,69 +1448,323 @@ def _scout_group_tags(tags):
     return out
 
 
-# ── TFT "attack click on left click" override ───────────────────────────────
-# Verified against a real install: the setting lives at
-#   game.cfg:               [General] section, line "EnableLeftMouseButtonAttackMove=0/1"
-#   PersistedSettings.json: files[name="Game.cfg"].sections[name="General"]
-#                           .settings[name="EnableLeftMouseButtonAttackMove"].value
-# Both are patched together so the change survives whichever file the client
-# actually reads at game launch.
-_TFT_SETTING = "EnableLeftMouseButtonAttackMove"
+# ── Lanes on the Scouting page ──────────────────────────────────────────────
+# Riot only names positions in ranked/draft; everywhere else the lane is
+# worked out from what each player brought and what they usually play, then
+# the five lanes are shared out so the team's total fit is best.
+SCOUT_LANES = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
+_SCOUT_LANE_ALIAS = {"top": "TOP", "jungle": "JUNGLE", "jg": "JUNGLE",
+                     "middle": "MIDDLE", "mid": "MIDDLE", "bottom": "BOTTOM",
+                     "bot": "BOTTOM", "adc": "BOTTOM", "carry": "BOTTOM",
+                     "utility": "UTILITY", "support": "UTILITY", "sup": "UTILITY"}
+# summoner spell → lane evidence (11 Smite, 7 Heal, 3 Exhaust, 12 Teleport,
+# 21 Barrier, 14 Ignite, 1 Cleanse)
+_SCOUT_SPELL_LANE = {11: {"JUNGLE": 8.0}, 7: {"BOTTOM": 2.5}, 3: {"UTILITY": 2.0},
+                     12: {"TOP": 1.5, "MIDDLE": 0.5}, 21: {"MIDDLE": 1.0},
+                     14: {"UTILITY": 0.6, "MIDDLE": 0.6}, 1: {"BOTTOM": 1.0}}
+# DDragon's main class tag → lane evidence (weak: history beats it)
+_SCOUT_CLASS_LANE = {"Marksman": {"BOTTOM": 2.5}, "Support": {"UTILITY": 2.5},
+                     "Mage": {"MIDDLE": 1.0, "UTILITY": 0.4}, "Assassin": {"MIDDLE": 1.2},
+                     "Fighter": {"TOP": 1.2, "JUNGLE": 0.4},
+                     "Tank": {"TOP": 1.0, "UTILITY": 0.5}}
 
-def _league_config_dir():
-    """<League install dir>/Config, located via the running LeagueClientUx.exe."""
-    for proc in psutil.process_iter(["name", "exe"]):
+
+def _scout_lane_norm(pos):
+    """'middle' / 'MID' / 'ADC' / 'SUPPORT' … → one of SCOUT_LANES, or None."""
+    return _SCOUT_LANE_ALIAS.get(str(pos or "").strip().lower())
+
+
+def _scout_lane_scores(hint):
+    """How well each lane fits one player. hint keys (all optional): pos (the
+    position Riot assigned), pref (lobby preference), spells, roles / champ_roles
+    ({lane: share of their games}, overall / on this champion), classes."""
+    sc = dict.fromkeys(SCOUT_LANES, 0.0)
+    given = _scout_lane_norm(hint.get("pos"))
+    if given:
+        sc[given] += 20.0
+    pref = _scout_lane_norm(hint.get("pref"))
+    if pref:
+        sc[pref] += 6.0
+    spells = [int(x) for x in (hint.get("spells") or []) if x]
+    if spells:
+        if SMITE_SPELL_ID not in spells:
+            sc["JUNGLE"] -= 8.0
+        for sp in spells:
+            for lane, w in _SCOUT_SPELL_LANE.get(sp, {}).items():
+                sc[lane] += w
+    for lane, f in (hint.get("roles") or {}).items():
+        if lane in sc:
+            sc[lane] += 4.0 * f
+    for lane, f in (hint.get("champ_roles") or {}).items():
+        if lane in sc:
+            sc[lane] += 5.0 * f
+    classes = hint.get("classes") or []
+    if classes:
+        for lane, w in _SCOUT_CLASS_LANE.get(classes[0], {}).items():
+            sc[lane] += w
+    return sc
+
+
+def _scout_assign_lanes(hints):
+    """One lane per player (a team of up to five), the share-out with the
+    best total fit. [None, …] when nothing at all is known."""
+    import itertools
+    n = len(hints)
+    if not n or n > 5:
+        return [None] * n
+    scores = [_scout_lane_scores(h) for h in hints]
+    if not any(v for sc in scores for v in sc.values()):
+        return [None] * n
+    best = max(itertools.permutations(SCOUT_LANES, n),
+               key=lambda perm: sum(scores[i][lane] for i, lane in enumerate(perm)))
+    return list(best)
+
+
+def _scout_role_shares(data, cid=0, champ_name=None):
+    """({lane: share}, {lane: share on this champion}) from a player's client
+    history (full weight) and op.gg games (half weight)."""
+    data = data or {}
+    roles, croles = {}, {}
+    tot = ctot = 0.0
+    norm = lambda s: _re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+    for d in data.get("deep") or []:
+        lane = d.get("role")
+        if lane in SCOUT_LANES:
+            roles[lane] = roles.get(lane, 0) + 1.0
+            tot += 1.0
+            if cid and int(d.get("champ_id") or 0) == int(cid):
+                croles[lane] = croles.get(lane, 0) + 1.0
+                ctot += 1.0
+    for g in data.get("games") or []:
+        lane = _scout_lane_norm(g.get("pos"))
+        if lane:
+            roles[lane] = roles.get(lane, 0) + 0.5
+            tot += 0.5
+            if champ_name and norm(g.get("champ")) == norm(champ_name):
+                croles[lane] = croles.get(lane, 0) + 0.5
+                ctot += 0.5
+    roles = {k: v / tot for k, v in roles.items()} if tot else {}
+    # one game on a champion isn't a habit — scale the share by sample size
+    trust = min(1.0, ctot / 3.0)
+    croles = {k: trust * v / ctot for k, v in croles.items()} if ctot else {}
+    return roles, croles
+
+
+_SCOUT_TIERS = ("IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD",
+                "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER")
+_SCOUT_ROMAN = {1: "I", 2: "II", 3: "III", 4: "IV"}
+
+
+def _scout_avg_rank(profs):
+    """'avg Gold II' over the ranked players among `profs` ('' if none)."""
+    vals = []
+    for prof in profs:
+        tier = str((prof or {}).get("tier") or "").upper()
+        if tier not in _SCOUT_TIERS:
+            continue
+        i = _SCOUT_TIERS.index(tier)
+        if i >= 7:                                  # Master+ has no divisions
+            vals.append(28 + (i - 7) * 2)
+            continue
+        div = prof.get("division")
         try:
-            if proc.info["name"] and "LeagueClientUx" in proc.info["name"]:
-                cfg_dir = Path(proc.info["exe"]).parent / "Config"
-                if cfg_dir.is_dir():
-                    return cfg_dir
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-    return None
+            div = int(div)
+        except (TypeError, ValueError):
+            div = {v: k for k, v in _SCOUT_ROMAN.items()}.get(str(div).upper(), 4)
+        vals.append(i * 4 + (4 - max(1, min(4, div))))
+    if not vals:
+        return ""
+    v = round(sum(vals) / len(vals))
+    if v >= 28:
+        label = _SCOUT_TIERS[min(9, 7 + (v - 28) // 2)].title()
+    else:
+        label = f"{_SCOUT_TIERS[v // 4].title()} {_SCOUT_ROMAN[4 - v % 4]}"
+    return f"avg {label}"
 
-def _read_game_cfg_setting(cfg_dir: Path):
-    text = (cfg_dir / "game.cfg").read_text(encoding="utf-8")
-    m = _re.search(rf"^{_TFT_SETTING}=(\S+)$", text, _re.M)
-    return m.group(1) if m else None
 
-def _write_game_cfg_setting(cfg_dir: Path, value: str) -> bool:
-    path = cfg_dir / "game.cfg"
-    text = path.read_text(encoding="utf-8")
-    new_text, n = _re.subn(rf"^{_TFT_SETTING}=\S+$",
-                           f"{_TFT_SETTING}={value}", text, count=1, flags=_re.M)
-    if not n:
-        return False
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(new_text, encoding="utf-8")
-    tmp.replace(path)
-    return True
+def _scout_pool(data, ddragon=None, limit=4):
+    """[{cid, name, wr, games}] — the season pool from op.gg, or the recent
+    games when there's no season data."""
+    prof, games = (data or {}).get("prof") or {}, (data or {}).get("games") or []
+    out = []
 
-def _write_persisted_setting(cfg_dir: Path, value: str) -> bool:
-    path = cfg_dir / "PersistedSettings.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    entry = None
-    for f in data.get("files", []):
-        if f.get("name") == "Game.cfg":
-            for sec in f.get("sections", []):
-                if sec.get("name") == "General":
-                    for s in sec.get("settings", []):
-                        if s.get("name") == _TFT_SETTING:
-                            entry = s
-    if entry is None:
-        return False
-    entry["value"] = value
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
-    tmp.replace(path)
-    return True
+    def cid_of(name, fallback=0):
+        try:
+            return int((ddragon.find_id_fuzzy(name) if ddragon and name else None)
+                       or fallback or 0)
+        except Exception:
+            return int(fallback or 0)
+    for c in (prof.get("pool") or [])[:limit]:
+        nm = c.get("name") or ""
+        cid = cid_of(nm, c.get("id"))
+        if not nm and cid and ddragon:
+            nm = ddragon.name(cid)
+        total = int(c.get("play") or 0)
+        if total:
+            out.append({"cid": cid, "name": nm, "games": total,
+                        "wr": round(c.get("win", 0) / total, 3)})
+    if not out and games:
+        agg: dict = {}
+        for g in games:
+            if g.get("champ"):
+                gw = agg.setdefault(g["champ"], [0, 0])
+                gw[0] += 1
+                gw[1] += 1 if g.get("result") == "WIN" else 0
+        for nm, (n, w) in sorted(agg.items(), key=lambda kv: -kv[1][0])[:limit]:
+            out.append({"cid": cid_of(nm), "name": nm, "games": n,
+                        "wr": round(w / max(1, n), 3)})
+    return out
 
-def _set_attack_click_on_left_click(cfg_dir: Path, value: str) -> bool:
-    """Write `value` ("0" or "1") to both game.cfg and PersistedSettings.json.
-    Returns True if at least one file was updated."""
-    ok1 = _write_game_cfg_setting(cfg_dir, value)
-    ok2 = _write_persisted_setting(cfg_dir, value)
-    return ok1 or ok2
+
+def _scout_rank_model(prof):
+    """{tier, label, lp, sub, sub_short} for the card's rank corner."""
+    prof = prof or {}
+    if not prof:
+        return {}
+    tier = str(prof.get("tier") or "").upper()
+    w, l = int(prof.get("wins") or 0), int(prof.get("losses") or 0)
+    if tier:
+        short = {"PLATINUM": "Plat", "GRANDMASTER": "GM"}
+        div = prof.get("division")
+        if isinstance(div, int) or str(div).isdigit():
+            div = _SCOUT_ROMAN.get(int(div), str(div))
+        show_div = div not in (None, "", 0, "0") and (
+            tier not in _SCOUT_TIERS or _SCOUT_TIERS.index(tier) < 7)
+        label = short.get(tier, tier.title()) + (f" {div}" if show_div else "")
+        lp = f"{prof['lp']} LP" if prof.get("lp") is not None else ""
+        sub = f"{w / max(1, w + l):.0%} WR · {w + l} games" if w + l else ""
+        q = prof.get("queue", "")
+        if q and q != "Solo":
+            sub = (sub + f" · {q}") if sub else q
+        short_sub = f"{w / max(1, w + l):.0%} WR · {w + l}g" if w + l else ""
+        return {"tier": tier, "label": label, "lp": lp, "sub": sub,
+                "sub_short": short_sub}
+    lvl = prof.get("level")
+    lv = f"level {lvl}" if lvl else ""
+    return {"tier": "", "label": "Unranked", "lp": "", "sub": lv, "sub_short": lv}
+
+
+def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
+                      me=False, source="", lane=None):
+    """Everything one Scouting card could show, as plain data for scout_paint,
+    which picks how much of it fits the window (scout_paint.LEVELS). Equal
+    models paint equal cards, so they double as the cache key."""
+    c = {"name": p["name"], "tag": p.get("tag", ""), "ally": bool(p.get("ally")),
+         "me": bool(me), "bot": bool(p.get("bot")), "lane": lane,
+         "spells": [int(x) for x in (p.get("spells") or []) if x][:2]}
+    cid = int(p.get("cid") or 0)
+    if not cid and p.get("champ") and ddragon is not None:
+        try:
+            cid = int(ddragon.find_id_fuzzy(p["champ"]) or 0)
+        except Exception:
+            cid = 0
+    pick = cid
+    note = "hover" if (cid and source == "champ select" and not p.get("locked")) else ""
+    if c["bot"]:
+        c.update(state="bot", cid=cid, champ_note="")
+        return c
+    if data is None:
+        c.update(state="fetching", cid=cid, champ_note=note)
+        return c
+    prof = data.get("prof") or {}
+    pool = _scout_pool(data, ddragon, limit=5)
+    if not cid and pool and pool[0].get("cid"):
+        cid, note = pool[0]["cid"], "main"          # no pick yet: show their main
+    deep = data.get("deep")
+    ds = [d for d in (deep or []) if d]
+    c.update(cid=cid, champ_note=note, rank=_scout_rank_model(prof), pool=pool,
+             form=[bool(d.get("win")) for d in
+                   sorted(ds, key=lambda d: d.get("when") or 0, reverse=True)],
+             loading_deep=deep is None)
+    # every tile; the painter shows as many as the card's size allows
+    stats = [s for s in _scout_form_stats(ds)
+             if not s[0].startswith("LAST ")]          # the form squares say it
+    c["stats"] = stats
+    tags = _scout_deep_tags(ds, pick)
+    if prof or data.get("games"):
+        tags += App._scout_tags(prof, data.get("games"), p.get("champ"),
+                                deep=len(ds) >= 4)
+    tags += list(duo_tags or [])
+    # a plain-number tag that only repeats a tile carries that tile's label:
+    # the painter drops it when the tile is on show (already coloured), and
+    # keeps it on small cards that have no tiles. Trait tags never repeat one.
+    tiles = {lab for lab, _v, _m in stats}
+    tile_of = {g: lab for lab, gs in _SCOUT_TILE_TAGS.items() if lab in tiles for g in gs}
+    groups = _scout_group_tags(tags)
+    c["groups"] = {k: [[t, tile_of.get(t.split(" ", 1)[0])] for t, _c in v]
+                   for k, v in groups.items()}
+    if not data.get("ok") and deep is not None and not ds:
+        c["state"], c["msg"] = "failed", "Lookup failed (op.gg and client history)."
+    else:
+        c["state"] = "ready"
+        if deep is not None and not any(c["groups"].values()):
+            c["msg"] = "Nothing unusual — plays like a normal player for their role."
+    return c
+
+
+class _ScoutAssets:
+    """Pictures for the painted Scouting page. Look-ups only read the disk,
+    so the paint thread never waits on the network; a missing picture is
+    queued for one background download and `on_ready` fires when a batch
+    has landed, so the page repaints with it."""
+
+    def __init__(self, ddragon, on_ready):
+        self._dd, self._on_ready = ddragon, on_ready
+        self._lock = threading.Lock()
+        self._queue, self._tried = [], set()
+        self._wake = threading.Event()
+        self._thread = None
+
+    def icon(self, cid):
+        return self._get("icon", cid, self._dd.icon_file)
+
+    def splash(self, cid):
+        return self._get("splash", cid, self._dd.splash_file)
+
+    def spell(self, sid):
+        return self._get("spell", sid, self._dd.spell_icon_file)
+
+    def retry(self):
+        """Refresh: try pictures that failed to download again."""
+        with self._lock:
+            self._tried.clear()
+
+    def _get(self, kind, ident, fn):
+        try:
+            ident = int(ident or 0)
+            path = fn(ident, download=False) if ident else None
+        except Exception:
+            return None
+        if path is None and ident and getattr(self._dd, "_version", None):
+            with self._lock:
+                if (kind, ident) not in self._tried:
+                    self._tried.add((kind, ident))
+                    self._queue.append((fn, ident))
+                    if self._thread is None or not self._thread.is_alive():
+                        self._thread = threading.Thread(target=self._run, daemon=True)
+                        self._thread.start()
+            self._wake.set()
+        return path
+
+    def _run(self):
+        while True:
+            self._wake.wait(30)
+            self._wake.clear()
+            got = False
+            while True:
+                with self._lock:
+                    if not self._queue:
+                        break
+                    fn, ident = self._queue.pop(0)
+                try:
+                    got = bool(fn(ident)) or got
+                except Exception:
+                    pass
+            if got:
+                try:
+                    self._on_ready()
+                except Exception:
+                    pass
 
 
 # ── Automation engine ─────────────────────────────────────────────────────────
@@ -1486,9 +1814,6 @@ class AutoEngine:
         self._friends_ts:       float = 0.0     # monotonic time of last friends fetch
         self._others_ready_notified: bool = False
         self._sound_cancel: threading.Event = threading.Event()
-        self._last_tft_poll:        float = 0.0   # throttle TFT gameMode checks
-        self._tft_saved_click_value: str  = None  # pre-TFT value pending restore
-        self._tft_detected_logged:  bool  = False # already reported this TFT session
         self.game_mode           = ""    # live session's LCU gameMode ("ARAM", "CLASSIC", "TFT", …)
         self.queue_id            = 0     # live session's queue id (450 = ARAM)
         self.map_id              = 0     # live session's map (12 = Howling Abyss)
@@ -1640,93 +1965,8 @@ class AutoEngine:
         # Runs during Matchmaking too so the leader can cancel if someone unreadies.
         if phase in ("Lobby", "Matchmaking"):
             self._handle_party_ready()
-            self._handle_tft_settings(cfg)
 
         # Invite handling already ran above for idle/lobby phases.
-
-    # ── TFT settings override ────────────────────────────────────────────────
-    def _current_game_mode(self):
-        """Best-effort current LCU gameMode ('TFT', 'CLASSIC', ...), or None."""
-        try:
-            r = self._lcu.get("/lol-lobby/v2/lobby")
-            if r.status_code == 200:
-                gm = r.json().get("gameConfig", {}).get("gameMode")
-                if gm:
-                    return gm
-        except Exception:
-            pass
-        try:
-            r = self._lcu.get("/lol-gameflow/v1/session")
-            if r.status_code == 200:
-                gm = r.json().get("gameData", {}).get("queue", {}).get("gameMode")
-                if gm:
-                    return gm
-        except Exception:
-            pass
-        return None
-
-    def _handle_tft_settings(self, cfg):
-        """When a TFT lobby/queue is detected, turn off attack-click-on-left-
-        click and remember the previous value for a manual restore later.
-        Always logs once per TFT session so detection is visible even when
-        no file change was needed (e.g. it was already off)."""
-        if not cfg.get("tftFixEnabled", True):
-            return
-        now = time.monotonic()
-        if now - self._last_tft_poll < 2.0:
-            return
-        self._last_tft_poll = now
-
-        if self._current_game_mode() != "TFT":
-            self._tft_detected_logged = False   # re-arm for the next TFT lobby
-            return
-        if self._tft_detected_logged:
-            return   # already reported this TFT session
-
-        cfg_dir = _league_config_dir()
-        if not cfg_dir:
-            self._log("TFT lobby detected, but the League install folder "
-                      "couldn't be located.")
-            self._tft_detected_logged = True
-            return
-        try:
-            current = _read_game_cfg_setting(cfg_dir)
-            if current is None:
-                self._log("TFT lobby detected, but the click setting "
-                          "couldn't be read from game.cfg.")
-            elif current == "0":
-                self._log("TFT lobby detected — attack-click on left click "
-                          "is already off, nothing to change.")
-            elif _set_attack_click_on_left_click(cfg_dir, "0"):
-                self._tft_saved_click_value = current
-                self._log(
-                    f"TFT lobby detected — disabled attack-click on left "
-                    f"click (was {current})."
-                )
-            else:
-                self._log("TFT lobby detected, but writing the setting failed.")
-        except Exception as exc:
-            self._log(f"TFT settings error: {exc}")
-        self._tft_detected_logged = True
-
-    def restore_tft_settings(self) -> bool:
-        """Manual restore of the pre-TFT value. Returns True if a restore
-        actually happened (False if nothing was pending)."""
-        if self._tft_saved_click_value is None:
-            return False
-        cfg_dir = _league_config_dir()
-        if not cfg_dir:
-            self._log("Restore failed: League client not found.")
-            return False
-        value = self._tft_saved_click_value
-        try:
-            if _set_attack_click_on_left_click(cfg_dir, value):
-                self._log(f"Restored attack-click on left click to {value}.")
-                self._tft_saved_click_value = None
-                return True
-        except Exception as exc:
-            self._log(f"Restore error: {exc}")
-        return False
 
     # ── Diagnostics ───────────────────────────────────────────────────────────
     def _log_champ_select_debug(self):
@@ -3073,6 +3313,7 @@ _OVERLAY_VK = {
     "F9":  0x78, "F10": 0x79, "F11": 0x7A, "F12": 0x7B,
     "Home": 0x24, "End": 0x23, "Insert": 0x2D, "Delete": 0x2E,
     "Prior": 0x21, "Next": 0x22,   # PgUp / PgDn (tkinter keysym names)
+    "Tab": 0x09,                   # League's scoreboard key
 }
 _OVERLAY_MOD_VK      = {"Ctrl": 0x11, "Shift": 0x10, "Alt": 0x12}
 _OVERLAY_KEY_DISPLAY = {"Prior": "PgUp", "Next": "PgDn"}
@@ -5193,7 +5434,28 @@ class App(tk.Tk):
         self._scout_cache:    dict = {}    # (name, tag) → scout result dict
         self._scout_fetching: set  = set() # (name, tag) fetches in flight
         self._scout_source    = ""         # "lobby" / "champ select" / "in game"
-        self._scout_glyphs:   dict = {}    # (glyph, px, color) → PhotoImage | False
+        self._scout_map       = 0          # map id of the lobby/game (11 = Summoner's Rift)
+        self._scout_me        = None       # (name, tag) of the signed-in player
+        # In game the page takes new player data only during the loading
+        # screen; once the game is running it holds a snapshot (no changes
+        # while he plays). Refresh shows anything that arrived late.
+        self._scout_frozen    = False
+        self._scout_snapshot  = None       # cache copy shown while frozen
+        self._scout_saw_loading = False    # watched this game's loading screen
+        # painted page (scout_paint): one picture, swapped in at once
+        self._scout_canvas    = None
+        self._scout_img_item  = None
+        self._scout_render_job = None
+        self._scout_reflow_job = None
+        self._scout_wrap_w    = 0
+        self._scout_paint_req = None       # (seq, page model) for the paint thread
+        self._scout_paint_seq = 0
+        self._scout_shown_seq = 0
+        self._scout_paint_wake = threading.Event()
+        self._scout_paint_thread = None
+        self._scout_photo     = None
+        self._scout_assets_gen = 0
+        self._scout_assets    = _ScoutAssets(self.ddragon, self._scout_assets_ready)
         self._scout_banned:   list = []    # champ names already banned/locked this champ select
         # client match history: gameId → digest inputs, kept for the whole run
         # (finished games never change, and Ranked 5s meets the same players)
@@ -5245,6 +5507,10 @@ class App(tk.Tk):
 
         # Scouting tab: follow the lobby / game roster and fetch public stats
         threading.Thread(target=self._watch_scouting, daemon=True).start()
+
+        # In game: spent gold vs lane opponents while the scoreboard key is held
+        self._gold_lanes_key, self._gold_lanes = None, {}
+        threading.Thread(target=self._watch_gold_diff, daemon=True).start()
 
         # Check for updates 3 s after startup so the UI is fully loaded first
         self.after(3000, lambda: threading.Thread(
@@ -5912,47 +6178,123 @@ class App(tk.Tk):
                   cursor="hand2", font=FONT_SMALL, padx=12, pady=0,
                   command=self._scout_force_refresh).pack(side="right")
 
-        # Scrollable card list
+        # The page itself: one painted picture, swapped in whole (scout_paint)
+        # so updates never blink, and sized to the window — the painter shows
+        # as much detail as fits, so there is nothing to scroll. (The wheel
+        # still scrolls in the rare case a tiny window can't fit even the
+        # smallest cards.)
         wrap = tk.Frame(pad, bg=DARK)
         wrap.pack(fill="both", expand=True)
         canvas = tk.Canvas(wrap, bg=DARK, highlightthickness=0, bd=0)
-        vsb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=vsb.set)
-        vsb.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        inner = tk.Frame(canvas, bg=DARK)
-        win = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>",
-                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: (
-            canvas.itemconfigure(win, width=e.width),
-            self._scout_reflow(e.width)))
+        self._scout_img_item = canvas.create_image(0, 0, anchor="nw")
+        canvas.bind("<Configure>", lambda e: self._scout_reflow(e.width, e.height))
         canvas.bind_all("<MouseWheel>", lambda e: (
             canvas.yview_scroll(int(-e.delta / 120), "units")
             if self._active_page == "Scouting" else None))
-        self._scout_list = inner
-        self._render_scouting()
+        self._scout_canvas = canvas
+        self._render_scouting(force=True)
 
-    def _scout_reflow(self, width):
-        """Re-render (debounced) when the list becomes meaningfully wider or
-        narrower, so the tag chips re-wrap to the new width."""
-        if abs(width - getattr(self, "_scout_wrap_w", 0)) < 48:
+    def _scout_reflow(self, width, height=0):
+        """Repaint (debounced) when the page changes size — cards fill the
+        width and the detail level follows the height."""
+        if abs(width - self._scout_wrap_w) < 6 and \
+                abs(height - getattr(self, "_scout_wrap_h", 0)) < 6:
             return
-        job = getattr(self, "_scout_reflow_job", None)
-        if job:
+        self._scout_wrap_h = height
+        if self._scout_reflow_job:
             try:
-                self.after_cancel(job)
+                self.after_cancel(self._scout_reflow_job)
             except Exception:
                 pass
-        self._scout_reflow_job = self.after(150, self._render_scouting)
+        self._scout_reflow_job = self.after(
+            120, lambda: (setattr(self, "_scout_reflow_job", None),
+                          self._render_scouting(force=True)))
 
     def _scout_force_refresh(self):
-        """Drop the cache and refetch everyone currently on the roster."""
+        """Refetch everyone on the roster. In game (page held since the
+        loading screen ended) it only shows what has arrived since."""
+        if self._scout_assets is not None:
+            self._scout_assets.retry()
+        if self._scout_frozen:
+            self._scout_snapshot = self._scout_copy_cache()
+            self._render_scouting(force=True)
+            return
         self._scout_cache.clear()
         for p in self._scout_roster:
             if not p.get("bot"):
                 self._scout_kick_fetch(p["name"], p["tag"])
-        self._render_scouting()
+        self._render_scouting(force=True)
+
+    # ── loading screen → hold the page for the game ──────────────────────────
+    @staticmethod
+    def _scout_game_loaded():
+        """True once the game is past its loading screen (the in-game Live
+        Client Data API reports a running clock)."""
+        try:
+            r = requests.get("https://127.0.0.1:2999/liveclientdata/gamestats",
+                             timeout=1.5, verify=False)
+            return r.status_code == 200 and \
+                float((r.json() or {}).get("gameTime") or 0) > 0
+        except Exception:
+            return False
+
+    def _scout_copy_cache(self):
+        for _ in range(3):
+            try:
+                return {k: dict(v) for k, v in list(self._scout_cache.items())}
+            except RuntimeError:          # a fetch thread wrote mid-copy
+                continue
+        return dict(self._scout_cache)
+
+    def _scout_pending(self):
+        """Players on the roster whose data hasn't fully arrived."""
+        return [p for p in self._scout_roster if not p.get("bot") and (
+            (p["name"], p["tag"]) not in self._scout_cache
+            or self._scout_cache[(p["name"], p["tag"])].get("deep") is None)]
+
+    def _scout_check_loading(self):
+        """Watcher (in game): freeze the page when the loading screen ends.
+        Started mid-game (the loading screen was missed), it waits until
+        everyone's data is in, then freezes."""
+        if self._scout_frozen:
+            return
+        if not self._scout_game_loaded():
+            self._scout_saw_loading = True
+            return
+        if self._scout_source != "in game":
+            return                          # roster not read yet
+        if not self._scout_saw_loading and self._scout_pending():
+            return
+        self._scout_snapshot = self._scout_copy_cache()
+        self._scout_frozen = True
+        late = len(self._scout_pending())
+        _dbg(f"[scout] loading screen over — page held for the game"
+             f"{f' ({late} still loading, hidden)' if late else ''}")
+        self.after(0, lambda: self._render_scouting(force=True))
+
+    def _scout_unfreeze(self):
+        self._scout_frozen = False
+        self._scout_snapshot = None
+        self._scout_saw_loading = False
+        self.after(0, lambda: self._render_scouting(force=True))
+
+    def _scout_view_cache(self):
+        if self._scout_frozen and self._scout_snapshot is not None:
+            return self._scout_snapshot
+        return self._scout_cache
+
+    def _scout_map_id(self):
+        """Map of the current lobby / game (11 = Summoner's Rift, 12 = ARAM)."""
+        try:
+            r = self._lcu.get("/lol-gameflow/v1/session")
+            if r.status_code == 200:
+                d = r.json() or {}
+                q = (d.get("gameData") or {}).get("queue") or {}
+                return int(q.get("mapId") or (d.get("map") or {}).get("id") or 0)
+        except Exception:
+            pass
+        return 0
 
     # ── roster discovery ──────────────────────────────────────────────────────
     _SCOUT_IDLE_MSG = ("Waiting for a lobby — both teams are scouted whenever the "
@@ -5972,6 +6314,17 @@ class App(tk.Tk):
                 r = self._lcu.get("/lol-gameflow/v1/gameflow-phase")
                 if r.status_code == 200:
                     phase = str(r.json())
+                # In game, new player data lands only during the loading
+                # screen; then the page holds still until the game is over.
+                if phase in ("GameStart", "InProgress", "Reconnect"):
+                    self._scout_check_loading()
+                elif phase:
+                    self._scout_saw_loading = False
+                    if self._scout_frozen:
+                        self._scout_unfreeze()
+                if self._scout_frozen:
+                    time.sleep(3.0)
+                    continue
                 roster, source = self._scout_roster_for_phase(phase)
                 # Champions already banned or locked can't be banned any more —
                 # the ban suggestions skip them, so keep that list current.
@@ -5980,10 +6333,17 @@ class App(tk.Tk):
                     self._scout_banned = banned
                     self.after(0, self._render_scouting)
                 if roster is not None:
-                    key = (source, tuple(sorted((p["name"], p["tag"], p["ally"], bool(p.get("locked")))
-                                                for p in roster)))
+                    key = (source, tuple(sorted(
+                        (p["name"], p["tag"], p["ally"], bool(p.get("locked")),
+                         int(p.get("cid") or 0), str(p.get("pos") or ""),
+                         tuple(p.get("spells") or ()))
+                        for p in roster)))
                     if key != last_key:
                         last_key = key
+                        if source != self._scout_source or not self._scout_me:
+                            self._scout_map = self._scout_map_id()
+                            summ = self._detect_summoner()
+                            self._scout_me = (summ[0], summ[1]) if summ else None
                         self._scout_roster = roster
                         self._scout_source = source
                         for p in roster:
@@ -6021,7 +6381,8 @@ class App(tk.Tk):
             if ident and ident not in seen:
                 seen.add(ident)
                 out.append({"name": ident[0], "tag": ident[1],
-                            "ally": ally, "bot": False})
+                            "ally": ally, "bot": False,
+                            "pref": str(mbr.get("firstPositionPreference") or "")})
 
         try:
             r = self._lcu.get("/lol-lobby/v2/lobby")
@@ -6096,9 +6457,12 @@ class App(tk.Tk):
                     cid = int(mbr.get("championId") or
                               mbr.get("championPickIntent") or 0)
                     out.append({"name": ident[0], "tag": ident[1],
-                                "ally": ally, "bot": False,
+                                "ally": ally, "bot": False, "cid": cid,
                                 "champ": self._scout_champ_name(cid),
-                                "locked": str(mbr.get("cellId")) in locked_cells})
+                                "locked": str(mbr.get("cellId")) in locked_cells,
+                                "pos": str(mbr.get("assignedPosition") or ""),
+                                "spells": [int(mbr.get("spell1Id") or 0),
+                                           int(mbr.get("spell2Id") or 0)]})
         except Exception as e:
             _dbg(f"[scout] champselect roster: {e}")
         return out
@@ -6157,10 +6521,11 @@ class App(tk.Tk):
                 cid = int(s.get("championId") or 0)
                 if not cid:
                     continue
+                spells = [int(s.get("spell1Id") or 0), int(s.get("spell2Id") or 0)]
                 for k in ("summonerInternalName", "puuid", "summonerId"):
                     v = s.get(k)
                     if v:
-                        sel[str(v)] = cid
+                        sel[str(v)] = (cid, spells)
             my_team = 0
             for ti, team in enumerate(teams):
                 if any(int(p.get("summonerId", 0) or 0) == me for p in team):
@@ -6170,21 +6535,25 @@ class App(tk.Tk):
                 for p in team:
                     sid = int(p.get("summonerId", 0) or 0)
                     ally = (ti == my_team)
+                    pos = str(p.get("selectedPosition") or "")
                     if not sid:            # bot
                         bname = p.get("botChampionName") or p.get("summonerName") \
                                 or "Bot"
                         out.append({"name": str(bname), "tag": "",
-                                    "ally": ally, "bot": True})
+                                    "ally": ally, "bot": True,
+                                    "cid": int(p.get("championId") or 0), "pos": pos})
                         continue
                     ident = self._scout_member_identity(p) \
                         or self._scout_resolve_summoner(sid)
                     if ident:
-                        cid = next((sel[str(p[k])] for k in
-                                    ("summonerInternalName", "puuid", "summonerId")
-                                    if p.get(k) and str(p[k]) in sel), 0)
+                        cid, spells = next((sel[str(p[k])] for k in
+                                            ("summonerInternalName", "puuid", "summonerId")
+                                            if p.get(k) and str(p[k]) in sel),
+                                           (int(p.get("championId") or 0), []))
                         out.append({"name": ident[0], "tag": ident[1],
-                                    "ally": ally, "bot": False,
-                                    "champ": self._scout_champ_name(cid)})
+                                    "ally": ally, "bot": False, "cid": cid,
+                                    "champ": self._scout_champ_name(cid),
+                                    "pos": pos, "spells": spells})
         except Exception as e:
             _dbg(f"[scout] ingame roster: {e}")
         return out
@@ -6777,410 +7146,214 @@ class App(tk.Tk):
                         (f"🤝 Duo with {ka[0]} ({shared} games)", MUTED))
         return out
 
-    # ── rendering ─────────────────────────────────────────────────────────────
-    def _scout_pool_line(self, data, limit=4):
-        """'Ahri 57% (54)   Yone 45% (42)   …' — win rate (games) from the season pool, or
-        the recent-20 aggregation when no season data exists."""
-        prof, games = data.get("prof") or {}, data.get("games") or []
-        bits = []
-        for c in (prof.get("pool") or [])[:limit]:
-            nm = c.get("name")
-            if not nm and c.get("id"):
-                try:
-                    nm = self.ddragon.name(int(c["id"]))
-                except Exception:
-                    nm = f"#{c['id']}"
-            total = c["play"]
-            wr = c.get("win", 0) / max(1, total)
-            bits.append(f"{nm} {wr:.0%} ({total})")
-        if not bits and games:
-            agg: dict = {}
-            for g in games:
-                if g.get("champ"):
-                    gw = agg.setdefault(g["champ"], [0, 0])
-                    gw[0] += 1
-                    gw[1] += 1 if g["result"] == "WIN" else 0
-            top = sorted(agg.items(), key=lambda kv: -kv[1][0])[:limit]
-            bits = [f"{nm} {w / max(1, n):.0%} ({n})" for nm, (n, w) in top]
-        return "   ".join(bits)
-
-    def _scout_measure(self, text, font):
-        """Pixel width of `text` in `font` (Font objects cached per spec)."""
-        cache = getattr(self, "_scout_fonts", None)
-        if cache is None:
-            cache = self._scout_fonts = {}
-        f = cache.get(font)
-        if f is None:
-            f = cache[font] = tkfont.Font(font=font)
-        return f.measure(text)
-
-    def _render_scouting(self):
-        host = getattr(self, "_scout_list", None)
-        if host is None:
+    # ── rendering: the page is painted (scout_paint) and swapped in whole ─────
+    def _render_scouting(self, force=False):
+        """Ask for a repaint. Cheap and safe to call often: calls within
+        80 ms merge, painting runs on its own thread, and the new picture
+        replaces the old one in one step, so nothing blinks. While the page
+        is held for a running game only `force` (resize, Refresh) repaints."""
+        if self._scout_canvas is None:
             return
-        self._scout_reflow_job = None
-        for w in host.winfo_children():
-            w.destroy()
-        roster = self._scout_roster
-        if hasattr(self, "_scout_status_var"):
-            if roster:
-                n_ally = sum(1 for p in roster if p["ally"])
-                src = self._scout_source or "lobby"
-                if len(roster) > n_ally:
-                    extra = f", {len(roster) - n_ally} enemies"
-                elif src == "champ select":
-                    extra = " — enemy names hidden until the game starts"
-                else:
-                    extra = ""
-                self._scout_status_var.set(
-                    f"Scouting {n_ally} allies{extra}  ({src})")
-            else:
-                self._scout_status_var.set(self._SCOUT_IDLE_MSG)
+        if self._scout_frozen and not force:
+            return
+        if self._scout_render_job:
+            return
+        self._scout_render_job = self.after(80, self._scout_paint_kick)
+
+    def _scout_paint_kick(self):
+        self._scout_render_job = None
+        try:
+            model = self._scout_page_model()
+        except Exception as e:
+            _dbg(f"[scout] page model: {e}")
+            return
+        self._scout_paint_seq += 1
+        self._scout_paint_req = (self._scout_paint_seq, model)
+        t = self._scout_paint_thread
+        if t is None or not t.is_alive():
+            self._scout_paint_thread = threading.Thread(
+                target=self._scout_paint_loop, daemon=True)
+            self._scout_paint_thread.start()
+        self._scout_paint_wake.set()
+
+    def _scout_paint_loop(self):
+        """Paint thread: always paints the newest request only."""
+        from scout_paint import ScoutPainter
+        painter = ScoutPainter(self._scout_assets)
+        gen = None
+        while True:
+            self._scout_paint_wake.wait()
+            self._scout_paint_wake.clear()
+            req, self._scout_paint_req = self._scout_paint_req, None
+            if not req:
+                continue
+            seq, model = req
+            if model.get("assets_gen") != gen:     # new pictures downloaded
+                gen = model.get("assets_gen")
+                painter.forget_images()
+            try:
+                img = painter.page(model)
+            except Exception as e:
+                _dbg(f"[scout] paint: {type(e).__name__}: {e}")
+                continue
+            try:
+                self.after(0, lambda s=seq, i=img: self._scout_show(s, i))
+            except Exception as e:                # Tk gone / not in mainloop
+                _dbg(f"[scout] hand-off: {e}")
+
+    def _scout_show(self, seq, img):
+        """Main thread: put the new picture up in place of the old one."""
+        if seq < self._scout_shown_seq or self._scout_canvas is None:
+            return
+        self._scout_shown_seq = seq
+        try:
+            from PIL import ImageTk
+            photo = ImageTk.PhotoImage(img)
+        except Exception as e:
+            _dbg(f"[scout] show: {e}")
+            return
+        cv = self._scout_canvas
+        cv.itemconfigure(self._scout_img_item, image=photo)
+        cv.configure(scrollregion=(0, 0, img.width, img.height))
+        self._scout_photo = photo                 # Tk drops unreferenced images
+
+    def _scout_assets_ready(self):
+        """Asset thread: pictures arrived — repaint with them."""
+        self._scout_assets_gen = getattr(self, "_scout_assets_gen", 0) + 1
+        try:
+            self.after(0, lambda: self._render_scouting(force=True))
+        except Exception:
+            pass
+
+    def _scout_status_text(self, roster):
         if not roster:
-            tk.Label(host, text="Nobody to scout yet.", bg=DARK, fg=FAINT,
-                     font=FONT_SMALL).pack(anchor="w", pady=8)
-            return
-
-        wrap_w = host.winfo_width()
-        if wrap_w < 200:   # not laid out yet — estimate from the window
-            wrap_w = max(480, self.winfo_width() - 196 - 2 * 18 - 18)
-        self._scout_wrap_w = wrap_w
-
-        duo = self._scout_duo_tags(roster, self._scout_cache)
-        by_name = lambda x: x["name"].lower()
-        allies  = sorted((p for p in roster if p["ally"]), key=by_name)
-        enemies = sorted((p for p in roster if not p["ally"]), key=by_name)
-
-        # ── Ban suggestions — only while bans are still possible ──
-        if self._scout_source in ("lobby", "champ select"):
-            self._render_ban_suggestions(host, roster, enemies, wrap_w)
-
-        if allies and enemies:
-            # Full game: the two teams sit side by side, scoreboard style, in
-            # compact cards — ten stacked full-width cards don't fit on screen.
-            cols = tk.Frame(host, bg=DARK)
-            cols.pack(fill="both", expand=True)
-            cols.columnconfigure(0, weight=1, uniform="scoutcol")
-            cols.columnconfigure(1, weight=1, uniform="scoutcol")
-            col_w = (wrap_w - 14) // 2
-            for i, (team, title, fg) in enumerate(
-                    ((allies, "YOUR TEAM", GREEN),
-                     (enemies, "ENEMY TEAM", RED))):
-                col = tk.Frame(cols, bg=DARK)
-                col.grid(row=0, column=i, sticky="new",
-                         padx=(0, 7) if i == 0 else (7, 0))
-                tk.Label(col, text=title, bg=DARK, fg=fg,
-                         font=("Segoe UI", 9, "bold"),
-                         anchor="w").pack(fill="x", pady=(0, 2))
-                for j, p in enumerate(team):
-                    self._scout_card(col, p, duo, col_w, compact=True,
-                                     last=j == len(team) - 1)
+            return self._SCOUT_IDLE_MSG
+        n_ally = sum(1 for p in roster if p["ally"])
+        src = self._scout_source or "lobby"
+        if len(roster) > n_ally:
+            extra = f", {len(roster) - n_ally} enemies"
+        elif src == "champ select":
+            extra = " — enemy names hidden until the game starts"
         else:
-            n = len(allies) + len(enemies)
-            for j, p in enumerate(allies + enemies):
-                self._scout_card(host, p, duo, wrap_w, compact=False,
-                                 last=j == n - 1)
+            extra = ""
+        txt = f"Scouting {n_ally} allies{extra}  ({src})"
+        if self._scout_frozen:
+            txt += "  ·  held since the loading screen"
+        return txt
 
-    def _render_ban_suggestions(self, host, roster, enemies, wrap_w):
-        """The 'who to ban' block at the top of the Scouting tab: the top 5
-        champions scored by _scout_ban_suggestions over the scouted enemies.
-        In ranked solo/flex champ select Riot hides enemy identities, so
-        there is nothing to score — say so instead of showing nothing."""
+    def _scout_lane_hint(self, p, data):
+        cid = int(p.get("cid") or 0)
+        if not cid and p.get("champ"):
+            try:
+                cid = int(self.ddragon.find_id_fuzzy(p["champ"]) or 0)
+            except Exception:
+                cid = 0
+        roles, croles = _scout_role_shares(data, cid, p.get("champ"))
+        return {"pos": p.get("pos"), "pref": p.get("pref"), "spells": p.get("spells"),
+                "roles": roles, "champ_roles": croles,
+                "classes": self.ddragon.tags(cid) if cid else []}
+
+    def _scout_page_model(self):
+        """Main thread: everything the page shows, as plain data for the
+        paint thread (scout_paint.ScoutPainter.page)."""
+        cv = self._scout_canvas
+        W = cv.winfo_width()
+        if W < 200:   # not laid out yet — estimate from the window
+            W = max(480, self.winfo_width() - 196 - 2 * 18 - 18)
+        self._scout_wrap_w = W
+        try:
+            scale = float(cv.winfo_fpixels("1i")) / 96.0
+        except Exception:
+            scale = 1.0
+        roster = list(self._scout_roster)
+        if hasattr(self, "_scout_status_var"):
+            self._scout_status_var.set(self._scout_status_text(roster))
+        H = cv.winfo_height()
+        # the page fits the window: the painter picks how much detail fits
+        m = {"width": W, "height": H if H >= 120 else 0, "scale": scale,
+             "assets_gen": getattr(self, "_scout_assets_gen", 0)}
+        if not roster:
+            m.update(mode="empty", empty=(
+                "Nobody to scout yet. The page fills in as soon as you're in a "
+                "lobby, champ select or a game."))
+            return m
+        cache = self._scout_view_cache()
+        source = self._scout_source
+        duo = self._scout_duo_tags(roster, cache)
+        key = lambda p: (p["name"], p["tag"])
+        allies = [p for p in roster if p["ally"]]
+        enemies = [p for p in roster if not p["ally"]]
+        lanes = {}
+        if self._scout_map in (0, 11):            # lanes only on Summoner's Rift
+            for team in (allies, enemies):
+                hints = [self._scout_lane_hint(p, cache.get(key(p))) for p in team]
+                for p, lane in zip(team, _scout_assign_lanes(hints)):
+                    lanes[key(p)] = lane
+        board = bool(allies and enemies)
+        me = tuple(self._scout_me) if self._scout_me else None
+
+        def card(p):
+            if p is None:
+                return None
+            k = key(p)
+            return _scout_card_model(p, cache.get(k), duo.get(k, []), self.ddragon,
+                                     me=k == me, source=source,
+                                     lane=lanes.get(k))
+        order = lambda p: (SCOUT_LANES.index(lanes[key(p)]) if lanes.get(key(p)) else 9,
+                           p["name"].lower())
+        if board:
+            # the ten-man board: one row per lane, your player vs theirs
+            A, E = sorted(allies, key=order), sorted(enemies, key=order)
+            rows = []
+            for lane in SCOUT_LANES:
+                a = next((p for p in A if lanes.get(key(p)) == lane), None)
+                e = next((p for p in E if lanes.get(key(p)) == lane), None)
+                if a or e:
+                    rows.append((card(a), card(e), lane))
+            la = [p for p in A if not lanes.get(key(p))]
+            le = [p for p in E if not lanes.get(key(p))]
+            for i in range(max(len(la), len(le))):
+                rows.append((card(la[i] if i < len(la) else None),
+                             card(le[i] if i < len(le) else None), None))
+            profs = lambda team: [(cache.get(key(p)) or {}).get("prof") or {} for p in team]
+            m.update(mode="teams", rows=rows,
+                     teams={"ally": _scout_avg_rank(profs(allies)),
+                            "enemy": _scout_avg_rank(profs(enemies))})
+        else:
+            m.update(mode="list", cards=[card(p) for p in sorted(roster, key=order)])
+        if source in ("lobby", "champ select"):
+            m["bans"], m["hint"] = self._scout_bans_model(roster, enemies, cache)
+        return m
+
+    def _scout_bans_model(self, roster, enemies, cache):
+        """(ban block, hint) for the top of the page — only while bans are
+        still possible. In ranked solo/flex champ select Riot hides enemy
+        identities, so there is nothing to score — the hint says so."""
         if not enemies:
             if self._scout_source == "champ select":
-                tk.Label(host, bg=DARK, fg=FAINT, font=FONT_HINT, justify="left",
-                         wraplength=max(300, wrap_w - 8),
-                         text=("Ban suggestions need the enemy roster — Riot hides "
-                               "it in ranked solo/flex champ select. They appear in "
-                               "Clash, custom and tournament-draft lobbies, where the "
-                               "enemy team is visible.")).pack(anchor="w", pady=(0, 8))
-            return
-        sugg = self._scout_ban_suggestions(roster, self._scout_cache, n=5,
-                                           exclude=self._scout_banned)
-        fetched = sum(1 for p in enemies if not p.get("bot")
-                      and (p["name"], p["tag"]) in self._scout_cache)
-        pending = sum(1 for p in enemies if not p.get("bot")) - fetched
-        head = tk.Frame(host, bg=DARK)
-        head.pack(fill="x", pady=(0, 3))
-        tk.Label(head, text="BAN SUGGESTIONS", bg=DARK, fg=RED,
-                 font=("Segoe UI", 9, "bold")).pack(side="left")
+                return None, ("Ban suggestions need the enemy roster — Riot hides it "
+                              "in ranked solo/flex champ select. They appear in Clash, "
+                              "custom and tournament-draft lobbies, where the enemy "
+                              "team is visible.")
+            return None, None
+        sugg = self._scout_ban_suggestions(roster, cache, n=5, exclude=self._scout_banned)
+        live = [p for p in enemies if not p.get("bot")]
+        pending = sum(1 for p in live if (p["name"], p["tag"]) not in cache)
         note = ("weighted toward narrow champion pools"
                 + (f"  ·  {pending} enemy fetch{'es' if pending != 1 else ''} pending"
                    if pending else ""))
-        tk.Label(head, text=note, bg=DARK, fg=FAINT,
-                 font=FONT_HINT).pack(side="left", padx=(10, 0), pady=(2, 0))
-        if not sugg:
-            tk.Label(host, text=("Nothing to ban yet — waiting on enemy data."
-                                 if pending else
-                                 "No enemy champion data to score."),
-                     bg=DARK, fg=FAINT, font=FONT_HINT).pack(anchor="w", pady=(0, 8))
-            return
-        border = tk.Frame(host, bg=CARD_BORDER)
-        border.pack(fill="x", pady=(0, 8))
-        card = tk.Frame(border, bg=CARD)
-        card.pack(fill="x", padx=1, pady=1)
-        top = sugg[0]["score"] or 1.0
-        for i, e in enumerate(sugg):
-            row = tk.Frame(card, bg=CARD)
-            row.pack(fill="x", padx=10, pady=(5 if i == 0 else 2, 5 if i == len(sugg) - 1 else 2))
-            tk.Label(row, text=f"{i + 1}", bg=CARD, fg=FAINT, width=2, anchor="e",
-                     font=("Segoe UI", 9, "bold")).pack(side="left")
-            cid = self.ddragon.find_id_fuzzy(e["champ"])
-            icon = self.get_champ_icon(cid) if cid is not None else None
-            if icon is not None:
-                tk.Label(row, image=icon, bg=CARD, bd=0).pack(side="left", padx=(6, 6))
-            info = tk.Frame(row, bg=CARD)
-            info.pack(side="left", fill="x", expand=True)
-            line = tk.Frame(info, bg=CARD)
-            line.pack(fill="x", anchor="w")
-            tk.Label(line, text=e["champ"], bg=CARD, fg=GOLD,
-                     font=("Segoe UI", 10, "bold")).pack(side="left")
-            # relative-strength bar
-            bar_w = 90
-            bar = tk.Canvas(line, width=bar_w, height=6, bg=CARD,
-                            highlightthickness=0, bd=0)
-            bar.pack(side="left", padx=(10, 0), pady=(5, 0))
-            bar.create_rectangle(0, 0, bar_w, 6, fill=PANEL, outline="")
-            bar.create_rectangle(0, 0, max(4, int(bar_w * e["score"] / top)), 6,
-                                 fill=RED, outline="")
-            tk.Label(info, text=e["why"], bg=CARD, fg=MUTED, font=FONT_HINT,
-                     anchor="w", justify="left",
-                     wraplength=max(240, wrap_w - 110)).pack(anchor="w")
-
-    def _scout_card(self, parent, p, duo, wrap_w, compact, last=False):
-        """One player card. compact=True is the ten-man two-column mode:
-        smaller fonts, short rank text, tag flavour trimmed."""
-        border = tk.Frame(parent, bg=CARD_BORDER)
-        border.pack(fill="x", pady=(0, 0 if last else 5))
-        card = tk.Frame(border, bg=CARD)
-        card.pack(fill="x", padx=1, pady=1)
-        px = 10 if compact else 14
-        inner_w = wrap_w - 2 * px - 2      # usable width inside the card
-        row = tk.Frame(card, bg=CARD)
-        row.pack(fill="x", padx=px, pady=(4, 0))
-
-        if not p["ally"] and not compact:   # single-column view only
-            tk.Label(row, text="ENEMY", bg=CARD, fg=RED,
-                     font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 10))
-        name_fnt = ("Segoe UI", 10, "bold")
-        tk.Label(row, text=p["name"], bg=CARD, fg=WHITE,
-                 font=name_fnt).pack(side="left")
-        if p["tag"]:
-            tk.Label(row, text=f"#{p['tag']}", bg=CARD, fg=FAINT,
-                     font=FONT_HINT).pack(side="left", padx=(3, 0), pady=(2, 0))
-
-        bottom_pad = 4
-        if p.get("bot"):
-            icon = self._scout_glyph_image("🤖", 14, MUTED)
-            tk.Label(row, text=" Bot — free win" if icon else "🤖 Bot — free win",
-                     image=icon or "", compound="left" if icon else "none",
-                     bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="right")
-            tk.Frame(card, bg=CARD, height=bottom_pad, width=1).pack()
-            return
-        data = self._scout_cache.get((p["name"], p["tag"]))
-        if data is None:
-            tk.Label(row, text="fetching…", bg=CARD, fg=FAINT,
-                     font=FONT_SMALL).pack(side="right")
-            tk.Frame(card, bg=CARD, height=bottom_pad, width=1).pack()
-            return
-
-        # rank on the right of the name: tier in gold, record muted
-        prof = data.get("prof") or {}
-        rank_main, rank_sub = self._scout_rank_parts(prof)
-        sub_fnt = FONT_HINT if compact else FONT_SMALL
-        if rank_sub:
-            tk.Label(row, text=rank_sub, bg=CARD, fg=MUTED,
-                     font=sub_fnt).pack(side="right", padx=(8, 0))
-        tk.Label(row, text=rank_main, bg=CARD,
-                 fg=GOLD if prof.get("tier") else MUTED,
-                 font=("Segoe UI", 9 if compact else 10, "bold")).pack(side="right")
-
-        # what they play: champion, win rate (games)
-        pool_txt = self._scout_pool_line(data, limit=3 if compact else 4)
-        if pool_txt:
-            line = tk.Frame(card, bg=CARD)
-            line.pack(fill="x", padx=px, pady=(1, 0))
-            tk.Label(line, text="PLAYS", bg=CARD, fg=FAINT,
-                     font=("Segoe UI", 7, "bold")).pack(side="left", padx=(0, 6))
-            tk.Label(line, text=pool_txt, bg=CARD, fg=TEAL,
-                     font=sub_fnt, anchor="w").pack(side="left")
-
-        # the numbers: labelled tiles, green/red against the role's norm
-        stats = _scout_form_stats(data.get("deep"), compact=compact)
-        if stats:
-            strip = tk.Frame(card, bg=PANEL)
-            strip.pack(fill="x", padx=px, pady=(5, 3))
-            for i, (lab, val, mood) in enumerate(stats):
-                strip.columnconfigure(i, weight=1, uniform="tile")
-                cell = tk.Frame(strip, bg=PANEL)
-                cell.grid(row=0, column=i, sticky="nsew", pady=(3, 3))
-                tk.Label(cell, text=lab, bg=PANEL, fg=FAINT,
-                         font=("Segoe UI", 7, "bold")).pack()
-                tk.Label(cell, text=val, bg=PANEL,
-                         fg={"good": SCOUT_GOOD, "bad": SCOUT_BAD}.get(mood, WHITE),
-                         font=("Segoe UI", 9 if compact else 11, "bold")).pack()
-        elif data.get("deep") is None:
-            tk.Label(card, text="Reading their last 10 games from the League client…",
-                     bg=CARD, fg=FAINT, font=FONT_HINT,
-                     anchor="w").pack(fill="x", padx=px, pady=(3, 1))
-
-        # tags, grouped: weak spots → strengths → notes (duo last)
-        deep = data.get("deep") or []
-        cid = 0
-        if p.get("champ"):
+        top = (sugg[0]["score"] if sugg else 0) or 1.0
+        items = []
+        for e in sugg:
             try:
-                cid = int(self.ddragon.find_id(p["champ"]) or 0)
+                cid = int(self.ddragon.find_id_fuzzy(e["champ"]) or 0)
             except Exception:
                 cid = 0
-        tags = _scout_deep_tags(deep, cid)
-        if data.get("prof") or data.get("games"):
-            tags += self._scout_tags(data.get("prof"), data.get("games"),
-                                     p.get("champ"), deep=len(deep) >= 4)
-        tags += duo.get((p["name"], p["tag"]), [])
-        # a plain-number tag that only repeats a tile is dropped (the tile is
-        # already green/red); trait tags like "Spectator" stay
-        tiles = {lab for lab, _v, _m in stats}
-        dupes = {g for lab, gs in _SCOUT_TILE_TAGS.items() if lab in tiles for g in gs}
-        tags = [t for t in tags if t[0].split(" ", 1)[0] not in dupes]
-        groups = _scout_group_tags(tags)
-        head_fnt = ("Segoe UI", 7, "bold")
-        rows_cfg = (("weak", "WEAK SPOTS", SCOUT_BAD, 2 if compact else 3),
-                    ("strong", "STRENGTHS", SCOUT_GOOD, 2),
-                    ("info", "NOTES", SCOUT_NOTE, 1))
-        head_w = max(self._scout_measure(t, head_fnt) for _, t, _, _ in rows_cfg) + 10
-        shown_any = False
-        for kind, title, color, rows in rows_cfg:
-            items = [(t, color) for t, _c in groups[kind]]
-            if not items:
-                continue
-            shown_any = True
-            grp = tk.Frame(card, bg=CARD)
-            grp.pack(fill="x", padx=px, pady=(1, 0))
-            head = tk.Frame(grp, bg=CARD, width=head_w, height=18)
-            head.pack(side="left", anchor="n", pady=(3, 0))
-            head.pack_propagate(False)
-            tk.Label(head, text=title, bg=CARD, fg=color, font=head_fnt,
-                     anchor="w").pack(fill="x")
-            self._scout_tag_flow(grp, items, inner_w - head_w, compact, 0,
-                                 max_rows=rows)
-        if not shown_any and data.get("deep") is not None:
-            msg = ("Lookup failed for this player (op.gg and client history)."
-                   if not data.get("ok") else
-                   "Nothing unusual — plays like a normal player for their role.")
-            tk.Label(card, text=msg, bg=CARD, fg=FAINT, font=FONT_SMALL,
-                     anchor="w").pack(fill="x", padx=px, pady=(2, 0))
-        tk.Frame(card, bg=CARD, height=bottom_pad, width=1).pack()
-
-    def _scout_rank_parts(self, prof):
-        """('Gold II · 41 LP', '44% WR · 109 games') — the second part is ''
-        when there's no ranked record."""
-        if not prof:
-            return "No data", ""
-        if prof.get("tier"):
-            tier = str(prof["tier"])
-            short = {"PLATINUM": "Plat", "DIAMOND": "Diamond", "GRANDMASTER": "GM",
-                     "CHALLENGER": "Challenger"}
-            div = prof.get("division")
-            main = short.get(tier.upper(), tier.title()) + \
-                (f" {div}" if div not in (None, "", 0) else "")
-            if prof.get("lp") is not None:
-                main += f" · {prof['lp']} LP"
-            w, l = int(prof.get("wins") or 0), int(prof.get("losses") or 0)
-            sub = f"{w / max(1, w + l):.0%} WR · {w + l} games" if w + l else ""
-            q = prof.get("queue", "")
-            if q and q != "Solo":
-                sub = (sub + f" · {q}") if sub else q
-            return main, sub
-        lvl = prof.get("level")
-        return "Unranked", (f"level {lvl}" if lvl else "")
-
-    @staticmethod
-    def _scout_emoji_split(txt):
-        """('🔥', 'Ranked hot streak') when the text leads with a glyph token,
-        else (None, txt). '+3' overflow chips have no glyph."""
-        head, _, rest = txt.partition(" ")
-        if rest and any(ord(c) > 0x2000 for c in head):
-            return head, rest.lstrip()
-        return None, txt
-
-    def _scout_glyph_image(self, glyph, size, color):
-        """`glyph` rendered via the Segoe UI Emoji color font as a size×size
-        PhotoImage. Monochrome dingbats (☠ 🕸 💀 …) are tinted with the tag
-        color so they don't vanish on the dark chip. None if it can't render
-        (caller falls back to plain text). Cached — PhotoImages must stay
-        referenced or Tk drops them."""
-        key = (glyph, size, color)
-        if key in self._scout_glyphs:
-            return self._scout_glyphs[key] or None
-        photo = None
-        try:
-            from PIL import Image, ImageDraw, ImageFont, ImageTk
-            fnt = ImageFont.truetype("seguiemj.ttf", size)
-            im = Image.new("RGBA", (size * 3, size * 3), (0, 0, 0, 0))
-            ImageDraw.Draw(im).text((size, size), glyph, font=fnt,
-                                    embedded_color=True)
-            box = im.getbbox()
-            if box:
-                im = im.crop(box)
-                pixels = [pxl for pxl in im.getdata() if pxl[3] > 0]
-                if pixels and max(max(pxl[:3]) - min(pxl[:3])
-                                  for pxl in pixels) <= 24:
-                    # monochrome glyph → recolor its silhouette
-                    tint = Image.new("RGBA", im.size, color)
-                    tint.putalpha(im.getchannel("A"))
-                    im = tint
-                im.thumbnail((size, size), Image.LANCZOS)
-                sq = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-                sq.paste(im, ((size - im.width) // 2,
-                              (size - im.height) // 2), im)
-                photo = ImageTk.PhotoImage(sq)
-        except Exception as e:
-            _dbg(f"[scout] glyph {glyph!r}: {e}")
-        self._scout_glyphs[key] = photo or False
-        return photo
-
-    def _scout_tag_flow(self, card, tags, avail, compact, px, max_rows=None):
-        """Tag chips laid out left→right, wrapping to a new row when the next
-        chip would spill past `avail`. Rows are capped (2 compact / 3 wide) so
-        one chatty player can't stretch their card — the overflow collapses
-        into a muted “+N” chip. Each chip leads with its tag's unique icon."""
-        fnt = FONT_HINT if compact else FONT_SMALL
-        pad_x = 6 if compact else 8
-        icon_px = 13 if compact else 15
-        max_rows = max_rows or (2 if compact else 3)
-        holder = tk.Frame(card, bg=CARD)
-        holder.pack(fill="x", padx=px, pady=(2, 1))
-        line, used, rows = None, 0, 0
-
-        def chip(parent, txt, color, icon=None):
-            tk.Label(parent, text=(" " + txt) if icon else txt,
-                     image=icon or "", compound="left" if icon else "none",
-                     bg=DARK, fg=color, font=fnt,
-                     padx=pad_x, pady=1).pack(side="left", padx=(0, 5),
-                                              pady=(0, 2))
-        for i, (txt, color) in enumerate(tags):
-            if compact:                     # keep the trait, drop the detail
-                txt = _re.sub(r" \([^)]*\)$", "", txt.split(" — ")[0])
-            glyph, shown = self._scout_emoji_split(txt)
-            icon = self._scout_glyph_image(glyph, icon_px, color) \
-                if glyph else None
-            if icon is None:
-                shown = txt                 # glyph unrenderable → keep as text
-            need = self._scout_measure(shown, fnt) + 2 * pad_x + 9 + \
-                (icon_px + 6 if icon else 0)
-            last_row = rows == max_rows
-            more = len(tags) - i
-            # reserve room for a “+N” chip whenever tags would be cut
-            if last_row and (used + need + (34 if more > 1 else 0) > avail):
-                chip(line, f"+{more}", FAINT)
-                break
-            if not last_row and (line is None or used + need > avail):
-                line = tk.Frame(holder, bg=CARD)
-                line.pack(fill="x", anchor="w")
-                used, rows = 0, rows + 1
-                last_row = rows == max_rows
-            chip(line, shown, color, icon)
-            used += need
+            items.append({"cid": cid, "name": e["champ"], "why": e["why"],
+                          "frac": round(max(0.0, min(1.0, e["score"] / top)), 3)})
+        empty = ("Nothing to ban yet — waiting on enemy data." if pending
+                 else "No enemy champion data to score.")
+        return {"items": items, "note": note, "empty": empty}, None
 
     # ── Champion portrait icons (for the squishy pick/ban chips) ───────────────
     def request_icon_prefetch(self):
@@ -8284,102 +8457,20 @@ class App(tk.Tk):
                              cursor="hand2", padx=12, pady=4, font=FONT_BTN,
                              command=cmd)
 
-        # ── Overlay ───────────────────────────────────────────────────────────
-        s = _section("Overlay", first=True)
+        # Helper — a smaller heading inside a card, under a thin rule.
+        def _sub(parent, text):
+            tk.Frame(parent, bg=CARD_BORDER, height=1).pack(fill="x", pady=(16, 8))
+            tk.Label(parent, text=text, bg=CARD, fg=GOLD,
+                     font=FONT_BTN).pack(anchor="w")
 
-        self._overlay_enabled_var = tk.BooleanVar(
-            value=bool(self.cfg.get("overlayEnabled", True)))
-        _check(s, "Show overlay on League client", self._overlay_enabled_var,
-               lambda: (
-                   self.cfg.__setitem__(
-                       "overlayEnabled", self._overlay_enabled_var.get()),
-                   save_config(self.cfg),
-               )).pack(anchor="w")
+        # Cards follow a match: lobby → champ select → in game → app.
 
-        # Keybind capture widget.
-        kb_row = _row(s, "Toggle keybind:")
-        self._kb_btn = self._make_keybind_button(kb_row, "overlayToggleKey")
-        self._kb_btn.pack(side="left", padx=(8, 0))
-
-        _sbtn(s, "Reset overlay position", self._reset_overlay_pos).pack(
-            anchor="w", pady=(10, 0))
-
-        # ── Build Overlay ─────────────────────────────────────────────────────
-        s = _section("Build Overlay")
-
-        self._build_overlay_var = tk.BooleanVar(value=False)
-        _check(s, "Show the build overlay now", self._build_overlay_var,
-               lambda: self._set_build_overlay_visible(
-                   self._build_overlay_var.get())).pack(anchor="w")
-        _hint(s, "The recommended build path for the champion loaded on the "
-                 "Builds tab (ranked or ARAM), floating over the client and the "
-                 "game. Drag it anywhere; hover an item for its name.")
-
-        bkb_row = _row(s, "Toggle keybind:")
-        self._build_kb_btn = self._make_keybind_button(bkb_row, "buildOverlayKey")
-        self._build_kb_btn.pack(side="left", padx=(8, 0))
-
-        self._build_auto_var = tk.BooleanVar(
-            value=bool(self.cfg.get("buildOverlayAutoShow", False)))
-        _check(s, "Pop up automatically when the game starts",
-               self._build_auto_var,
-               lambda: (
-                   self.cfg.__setitem__("buildOverlayAutoShow",
-                                        self._build_auto_var.get()),
-                   save_config(self.cfg),
-               )).pack(anchor="w", pady=(8, 0))
-        _sbtn(s, "Reset build overlay position",
-              self._reset_build_overlay_pos).pack(anchor="w", pady=(10, 0))
-        _hint(s, "In-game it needs Borderless or Windowed mode — exclusive "
-                 "Fullscreen hides every overlay.")
-
-        # ── Ranked 5s ─────────────────────────────────────────────────────────
-        s = _section("Ranked 5s")
-        self._ban_scouting_var = tk.BooleanVar(
-            value=bool(self.cfg.get("autoBanScouting", True)))
-        _check(s, "Auto-ban from scouting", self._ban_scouting_var,
-               lambda: (
-                   self.cfg.__setitem__("autoBanScouting",
-                                        self._ban_scouting_var.get()),
-                   save_config(self.cfg),
-               )).pack(anchor="w")
-        _hint(s, "In Ranked 5s the enemy team is visible, so Auto Ban takes the top "
-                 "ban suggestion from the Scouting tab — ahead of your permabans and "
-                 "role bans — and skips enemies who already locked a champion.")
-        _hint(s, "If enemy stats are still loading it holds the ban until they "
-                 "arrive or the turn nearly runs out; with no data it uses your "
-                 "ban lists as usual. Needs Auto Ban on.")
-
-        # ── Summoner Spell Keys ───────────────────────────────────────────────
-        s = _section("Summoner Spell Keys")
-        labels = ["Any"] + [n for _, n in SPELL_KEY_CHOICES]
-        id_to_label = {sid: n for sid, n in SPELL_KEY_CHOICES}
-        self._spell_key_vars = {}
-        for key in ("D", "F"):
-            row = _row(s, f"{key} key:")
-            cur = int(self.cfg.get(f"spellKey{key}") or 0)
-            var = tk.StringVar(value=id_to_label.get(_SPELL_SAME.get(cur, cur), "Any"))
-            self._spell_key_vars[key] = var
-            om = tk.OptionMenu(row, var, *labels,
-                               command=lambda v, k=key: self._set_spell_key(k, v))
-            om.config(bg=BTN_BG, fg=WHITE, activebackground=BTN_HOV,
-                      activeforeground=WHITE, relief="flat", highlightthickness=0,
-                      font=FONT_BTN, width=10, cursor="hand2", bd=0)
-            om["menu"].config(bg=PANEL, fg=WHITE, activebackground=GOLD,
-                              activeforeground=DARK, font=FONT_SMALL, bd=0)
-            om.pack(side="left", padx=(8, 0))
-        _hint(s, "When an imported spell pair includes the spell you pick, it always "
-                 "lands on that key — auto import and the Builds tab's Apply both "
-                 "follow it.")
-        _hint(s, "It never changes which two spells you get: with Flash on F, a "
-                 "Ghost + Heal build stays Ghost + Heal.")
-
-        # ── Party Ready-Up ────────────────────────────────────────────────────
-        s = _section("Party Ready-Up")
+        # ── Party Ready-Up ──────────────────────────────────────────────────────────
+        s = _section('Party Ready-Up', first=True)
 
         self._ready_up_var = tk.BooleanVar(
             value=bool(self.cfg.get("readyUpEnabled", True)))
-        _check(s, "Enabled", self._ready_up_var,
+        _check(s, "Use party ready-up", self._ready_up_var,
                self._on_ready_up_toggle).pack(anchor="w")
 
         relay_row = _row(s, "Relay URL:")
@@ -8397,9 +8488,59 @@ class App(tk.Tk):
         relay_entry.bind("<FocusOut>", _persist_relay)
         relay_entry.bind("<Return>",  _persist_relay)
         _hint(s, "e.g. http://your-server-ip:8777  (same for everyone in the party)")
+        _sub(s, "Ready-up button")
+        self._overlay_enabled_var = tk.BooleanVar(
+            value=bool(self.cfg.get("overlayEnabled", True)))
+        _check(s, "Show the ready-up button over the League client", self._overlay_enabled_var,
+               lambda: (
+                   self.cfg.__setitem__(
+                       "overlayEnabled", self._overlay_enabled_var.get()),
+                   save_config(self.cfg),
+               )).pack(anchor="w")
 
-        # ── Auto-Accept Invites ───────────────────────────────────────────────
-        s = _section("Auto-Accept Invites")
+        kb_row = _row(s, "Toggle keybind:")
+        self._kb_btn = self._make_keybind_button(kb_row, "overlayToggleKey")
+        self._kb_btn.pack(side="left", padx=(8, 0))
+
+        _sbtn(s, "Reset button position", self._reset_overlay_pos).pack(
+            anchor="w", pady=(10, 0))
+        _sub(s, "Reminder sound")
+        self._neeko_sound_var = tk.BooleanVar(
+            value=bool(self.cfg.get("neekoSoundEnabled", True)))
+        _check(s, "Neeko's friendly ready-up reminder", self._neeko_sound_var,
+               lambda: (
+                   self.cfg.__setitem__("neekoSoundEnabled",
+                                        self._neeko_sound_var.get()),
+                   save_config(self.cfg),
+               )).pack(anchor="w")
+        _hint(s, "Plays after 30 s when all other tool users in your party are ready")
+
+        vol_row = _row(s, "Volume:")
+        self._neeko_vol_var = tk.IntVar(
+            value=int(self.cfg.get("neekoSoundVolume", 80)))
+        pct_str = tk.StringVar(value=f"{self._neeko_vol_var.get()}%")
+
+        def _on_vol_change(val):
+            self._neeko_vol_var.set(val)
+            pct_str.set(f"{val}%")
+            self.cfg["neekoSoundVolume"] = val
+            save_config(self.cfg)
+
+        HexSlider(vol_row, value=self._neeko_vol_var.get(),
+                  command=_on_vol_change, bg=CARD).pack(side="left", padx=(8, 0))
+        tk.Label(vol_row, textvariable=pct_str, bg=CARD, fg=TEXT,
+                 font=FONT_SMALL, width=4, anchor="w").pack(
+            side="left", padx=(6, 0))
+        tk.Button(vol_row, text="🔊", bg=BTN_BG, fg=TEXT,
+                  relief="flat", cursor="hand2", padx=6, pady=1,
+                  activebackground=BTN_HOV, font=FONT_LABEL,
+                  command=lambda: _play_sound(
+                      READY_SOUND,
+                      max(0, min(100, self._neeko_vol_var.get())) / 100.0,
+                  )).pack(side="left", padx=(8, 0))
+
+        # ── Auto-Accept Invites ─────────────────────────────────────────────────────
+        s = _section('Auto-Accept Invites')
 
         self._invite_var = tk.BooleanVar(
             value=bool(self.cfg.get("autoAcceptInvites", False)))
@@ -8444,32 +8585,128 @@ class App(tk.Tk):
         wl_entry.bind("<Enter>", _tip_show)
         wl_entry.bind("<Leave>", _tip_hide)
 
-        # ── TFT Left-Click Fix ───────────────────────────────────────────────
-        s = _section("TFT Left-Click Fix")
+        # ── Champ Select ────────────────────────────────────────────────────────────
+        s = _section('Champ Select')
 
-        self._tft_fix_var = tk.BooleanVar(
-            value=bool(self.cfg.get("tftFixEnabled", True)))
-        _check(s, 'Disable "attack click on left click" in TFT lobbies',
-               self._tft_fix_var,
+        self._ban_scouting_var = tk.BooleanVar(
+            value=bool(self.cfg.get("autoBanScouting", True)))
+        _check(s, "Ranked 5s: auto-ban from scouting", self._ban_scouting_var,
                lambda: (
-                   self.cfg.__setitem__("tftFixEnabled", self._tft_fix_var.get()),
+                   self.cfg.__setitem__("autoBanScouting",
+                                        self._ban_scouting_var.get()),
                    save_config(self.cfg),
                )).pack(anchor="w")
-        _hint(s, "Applied automatically once a Teamfight Tactics lobby or "
-                 "queue is detected")
+        _hint(s, "Ranked 5s shows the enemy team, so Auto Ban takes the Scouting "
+                 "tab's top ban suggestion first (skipping champions already locked), "
+                 "then your ban lists. Needs Auto Ban on.")
+        _sub(s, "Summoner spell keys")
+        labels = ["Any"] + [n for _, n in SPELL_KEY_CHOICES]
+        id_to_label = {sid: n for sid, n in SPELL_KEY_CHOICES}
+        self._spell_key_vars = {}
+        for key in ("D", "F"):
+            row = _row(s, f"{key} key:")
+            cur = int(self.cfg.get(f"spellKey{key}") or 0)
+            var = tk.StringVar(value=id_to_label.get(_SPELL_SAME.get(cur, cur), "Any"))
+            self._spell_key_vars[key] = var
+            om = tk.OptionMenu(row, var, *labels,
+                               command=lambda v, k=key: self._set_spell_key(k, v))
+            om.config(bg=BTN_BG, fg=WHITE, activebackground=BTN_HOV,
+                      activeforeground=WHITE, relief="flat", highlightthickness=0,
+                      font=FONT_BTN, width=10, cursor="hand2", bd=0)
+            om["menu"].config(bg=PANEL, fg=WHITE, activebackground=GOLD,
+                              activeforeground=DARK, font=FONT_SMALL, bd=0)
+            om.pack(side="left", padx=(8, 0))
+        _hint(s, "When an imported spell pair includes the spell you pick, it lands "
+                 "on that key. It never changes which two spells you get.")
 
-        tft_row = tk.Frame(s, bg=CARD)
-        tft_row.pack(anchor="w", pady=(10, 0))
-        self._tft_status_var = tk.StringVar()
-        tk.Label(tft_row, textvariable=self._tft_status_var, bg=CARD,
-                 fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(0, 10))
-        _sbtn(tft_row, "Restore normal settings",
-              self._on_restore_tft).pack(side="left")
-        self._update_tft_status()
+        # ── Build Overlay ───────────────────────────────────────────────────────────
+        s = _section('Build Overlay')
 
-        # ── Stream Deck API ───────────────────────────────────────────────────
-        s = _section("Stream Deck API")
+        self._build_overlay_var = tk.BooleanVar(value=False)
+        _check(s, "Show the build overlay now", self._build_overlay_var,
+               lambda: self._set_build_overlay_visible(
+                   self._build_overlay_var.get())).pack(anchor="w")
+        _hint(s, "The recommended build path for the champion loaded on the "
+                 "Builds tab (ranked or ARAM), floating over the client and the "
+                 "game. Drag it anywhere; hover an item for its name.")
 
+        bkb_row = _row(s, "Toggle keybind:")
+        self._build_kb_btn = self._make_keybind_button(bkb_row, "buildOverlayKey")
+        self._build_kb_btn.pack(side="left", padx=(8, 0))
+
+        self._build_auto_var = tk.BooleanVar(
+            value=bool(self.cfg.get("buildOverlayAutoShow", False)))
+        _check(s, "Pop up automatically when the game starts",
+               self._build_auto_var,
+               lambda: (
+                   self.cfg.__setitem__("buildOverlayAutoShow",
+                                        self._build_auto_var.get()),
+                   save_config(self.cfg),
+               )).pack(anchor="w", pady=(8, 0))
+        _sbtn(s, "Reset build overlay position",
+              self._reset_build_overlay_pos).pack(anchor="w", pady=(10, 0))
+        _hint(s, "In-game it needs Borderless or Windowed mode — exclusive "
+                 "Fullscreen hides every overlay.")
+
+        # ── Gold Difference ─────────────────────────────────────────────────────────
+        s = _section('Gold Difference')
+        self._gold_diff_var = tk.BooleanVar(
+            value=bool(self.cfg.get("goldDiffEnabled", True)))
+        _check(s, "Gold overlay on the scoreboard (on/off)",
+               self._gold_diff_var,
+               lambda: self._set_gold_overlay(self._gold_diff_var.get())).pack(anchor="w")
+        _hint(s, "Hold the scoreboard key in game: a badge in each lane row points "
+                 "at whoever has spent more on items (consumables don't count) — "
+                 "teal is good for your team, red is bad. The team total sits under "
+                 "the kill counter. Also in the tray icon's menu.")
+        gkb_row = _row(s, "Scoreboard key:")
+        self._gold_kb_btn = self._make_keybind_button(gkb_row, "goldDiffKey")
+        self._gold_kb_btn.pack(side="left", padx=(8, 0))
+
+        def _gold_menu(label, cfg_key, choices, cast=str):
+            row = _row(s, label)
+            names = [n for n, _v in choices]
+            cur = self.cfg.get(cfg_key)
+            var = tk.StringVar(value=next((n for n, v in choices if v == cur), names[0]))
+
+            def _set(name):
+                self.cfg[cfg_key] = cast(dict(choices)[name])
+                save_config(self.cfg)
+            om = tk.OptionMenu(row, var, *names, command=_set)
+            om.config(bg=BTN_BG, fg=WHITE, activebackground=BTN_HOV,
+                      activeforeground=WHITE, relief="flat", highlightthickness=0,
+                      font=FONT_BTN, width=18, cursor="hand2", bd=0)
+            om["menu"].config(bg=PANEL, fg=WHITE, activebackground=GOLD,
+                              activeforeground=DARK, font=FONT_SMALL, bd=0)
+            om.pack(side="left", padx=(8, 0))
+            return var
+
+        self._gold_size_var = _gold_menu(
+            "Size:", "goldDiffSize",
+            [("Normal", 1.0), ("Small", 0.85), ("Large", 1.2)], float)
+
+        def _gold_refind():
+            self.cfg["goldDiffBoards"] = {}
+            save_config(self.cfg)
+        _sbtn(s, "Find the scoreboard again", _gold_refind).pack(anchor="w", pady=(10, 0))
+        _hint(s, "Use after changing the HUD scale. Needs Borderless or Windowed mode.")
+
+        # ── App ─────────────────────────────────────────────────────────────────────
+        s = _section('App')
+
+        self._startup_var = tk.BooleanVar(value=self._startup_enabled())
+        _check(s, "Launch at Windows startup (minimised to tray)",
+               self._startup_var,
+               lambda: self._set_startup(self._startup_var.get())).pack(anchor="w")
+        _hint(s, "Runs quietly in the tray and auto-connects when League opens")
+        upd_row = tk.Frame(s, bg=CARD)
+        upd_row.pack(anchor="w", pady=(10, 0))
+        _sbtn(upd_row, "Check for Updates",
+              self._manual_update_check).pack(side="left")
+        tk.Label(upd_row, text=f"Current version:  v{APP_VERSION}",
+                 bg=CARD, fg=FAINT,
+                 font=FONT_HINT).pack(side="left", padx=(12, 0))
+        _sub(s, "Stream Deck API")
         api_row = _row(s, "Port:")
         self._api_port_var = tk.StringVar(
             value=str(self.cfg.get("localApiPort", 8778)))
@@ -8489,63 +8726,6 @@ class App(tk.Tk):
         _api_port_now = self.cfg.get("localApiPort", 8778)
         _hint(s, (f"GET http://127.0.0.1:{_api_port_now}/ready-up"
                   f"  ·  /accept  ·  /build-overlay  ·  /status  ·  0 = disabled"))
-
-        # ── Startup ───────────────────────────────────────────────────────────
-        s = _section("Startup")
-
-        self._startup_var = tk.BooleanVar(value=self._startup_enabled())
-        _check(s, "Launch at Windows startup (minimised to tray)",
-               self._startup_var,
-               lambda: self._set_startup(self._startup_var.get())).pack(anchor="w")
-        _hint(s, "Runs quietly in the tray and auto-connects when League opens")
-
-        # ── Updates ───────────────────────────────────────────────────────────
-        s = _section("Updates")
-
-        upd_row = tk.Frame(s, bg=CARD)
-        upd_row.pack(anchor="w")
-        _sbtn(upd_row, "Check for Updates",
-              self._manual_update_check).pack(side="left")
-        tk.Label(upd_row, text=f"Current version:  v{APP_VERSION}",
-                 bg=CARD, fg=FAINT,
-                 font=FONT_HINT).pack(side="left", padx=(12, 0))
-
-        # ── Audio ─────────────────────────────────────────────────────────────
-        s = _section("Audio")
-
-        self._neeko_sound_var = tk.BooleanVar(
-            value=bool(self.cfg.get("neekoSoundEnabled", True)))
-        _check(s, "Neeko's friendly ready up reminder", self._neeko_sound_var,
-               lambda: (
-                   self.cfg.__setitem__("neekoSoundEnabled",
-                                        self._neeko_sound_var.get()),
-                   save_config(self.cfg),
-               )).pack(anchor="w")
-        _hint(s, "Plays after 30 s when all other tool users in your party are ready")
-
-        vol_row = _row(s, "Volume:")
-        self._neeko_vol_var = tk.IntVar(
-            value=int(self.cfg.get("neekoSoundVolume", 80)))
-        pct_str = tk.StringVar(value=f"{self._neeko_vol_var.get()}%")
-
-        def _on_vol_change(val):
-            self._neeko_vol_var.set(val)
-            pct_str.set(f"{val}%")
-            self.cfg["neekoSoundVolume"] = val
-            save_config(self.cfg)
-
-        HexSlider(vol_row, value=self._neeko_vol_var.get(),
-                  command=_on_vol_change, bg=CARD).pack(side="left", padx=(8, 0))
-        tk.Label(vol_row, textvariable=pct_str, bg=CARD, fg=TEXT,
-                 font=FONT_SMALL, width=4, anchor="w").pack(
-            side="left", padx=(6, 0))
-        tk.Button(vol_row, text="🔊", bg=BTN_BG, fg=TEXT,
-                  relief="flat", cursor="hand2", padx=6, pady=1,
-                  activebackground=BTN_HOV, font=FONT_LABEL,
-                  command=lambda: _play_sound(
-                      READY_SOUND,
-                      max(0, min(100, self._neeko_vol_var.get())) / 100.0,
-                  )).pack(side="left", padx=(8, 0))
 
         # Bottom breathing room so the last card isn't flush with the save bar.
         tk.Frame(body, bg=DARK, height=18).pack(fill="x")
@@ -8766,6 +8946,11 @@ class App(tk.Tk):
         menu = pystray.Menu(
             pystray.MenuItem("Open", lambda *_: self.after(0, self._show_window),
                              default=True),
+            pystray.MenuItem(
+                "Gold overlay",
+                lambda *_: self.after(0, lambda: self._set_gold_overlay(
+                    not self.cfg.get("goldDiffEnabled", True))),
+                checked=lambda _item: bool(self.cfg.get("goldDiffEnabled", True))),
             pystray.MenuItem("Quit", lambda *_: self.after(0, self._quit_app)),
         )
         self._tray = pystray.Icon("loltool", img, "LOL Client Tool", menu)
@@ -8958,6 +9143,226 @@ class App(tk.Tk):
                     was_down[cfg_key] = False
             time.sleep(0.05)
 
+    # ── in-game spent-gold overlay ───────────────────────────────────────────
+    def _set_gold_overlay(self, on):
+        """Turn the in-game gold overlay on or off (Settings checkbox and the
+        tray menu share this); the watcher reads the setting every pass."""
+        self.cfg["goldDiffEnabled"] = bool(on)
+        save_config(self.cfg)
+        var = getattr(self, "_gold_diff_var", None)
+        if var is not None and var.get() != bool(on):
+            var.set(bool(on))
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.update_menu()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _gold_fetch():
+        """The live game's allgamedata, or None when no game is running."""
+        try:
+            r = requests.get("https://127.0.0.1:2999/liveclientdata/allgamedata",
+                             timeout=1.0, verify=False)
+            if r.status_code == 200:
+                d = r.json()
+                if isinstance(d, dict) and d.get("allPlayers"):
+                    return d
+        except Exception:
+            pass
+        return None
+
+    def _gold_lane_hint(self, p, cache):
+        import gold_overlay as go
+        champ = str(p.get("championName") or "")
+        try:
+            cid = int(self.ddragon.find_id_fuzzy(champ) or 0)
+        except Exception:
+            cid = 0
+        name = str(p.get("riotIdGameName") or go.riot_id(p).split("#")[0])
+        tag = str(p.get("riotIdTagLine") or "")
+        roles, croles = _scout_role_shares(cache.get((name, tag)), cid, champ)
+        return {"pos": p.get("position"), "spells": go.spell_ids(p, SPELL_IMG),
+                "roles": roles, "champ_roles": croles,
+                "classes": self.ddragon.tags(cid) if cid else []}
+
+    def _gold_model(self, data):
+        """Plain data for the gold panel from allgamedata, or None when the
+        mode has no two sides to compare (Arena)."""
+        import gold_overlay as go
+        players = [p for p in data.get("allPlayers") or [] if isinstance(p, dict)]
+        gd = data.get("gameData") or {}
+        try:
+            mapn = int(gd.get("mapNumber") or 0)
+        except (TypeError, ValueError):
+            mapn = 0
+        if len(players) < 2 or mapn == 30 or str(gd.get("gameMode")) == "CHERRY":
+            return None
+        rift = mapn == 11
+        key = tuple(sorted((go.riot_id(p), str(p.get("championName")),
+                            str(p.get("position"))) for p in players))
+        if rift and key != self._gold_lanes_key:
+            cache = self._scout_copy_cache()
+            lanes = {}
+            for team in ("ORDER", "CHAOS"):
+                tp = [p for p in players if p.get("team") == team]
+                hints = [self._gold_lane_hint(p, cache) for p in tp]
+                for p, lane in zip(tp, _scout_assign_lanes(hints)):
+                    lanes[go.riot_id(p)] = lane
+            self._gold_lanes_key, self._gold_lanes = key, lanes
+        ap = data.get("activePlayer") or {}
+        me = ap.get("riotId") or ap.get("summonerName") or ""
+        return go.build_model(players, me, self.ddragon.item_costs(),
+                              self._gold_lanes if rift else {},
+                              icon_of=self.ddragon.find_id_fuzzy, pair_by_lane=rift)
+
+    @staticmethod
+    def _gold_find_board(rect):
+        """(centre x, first-row top, row height) of the open scoreboard in
+        screen pixels, found from its centre divider in a grab of a narrow
+        band down the middle of the game window; None if not seen. The grab
+        leaves out layered windows, so our own badges never get in the way."""
+        import gold_overlay as go
+        from PIL import ImageGrab
+        l, t, r, b = rect
+        w, h = r - l, b - t
+        cx, half = l + w // 2, max(20, w // 64)
+        band = (cx - half, t + int(h * 0.08), cx + half + 1, t + int(h * 0.95))
+        try:
+            strip = ImageGrab.grab(bbox=band, all_screens=True)
+        except Exception as e:
+            _dbg(f"[gold] grab: {e}")
+            return None
+        f = go.find_divider(strip, int(h * 0.2))
+        if not f or not (h * 0.15 <= f[2] - f[1] <= h * 0.6):
+            return None
+        x, top, bottom = f
+        return band[0] + x, band[1] + top, (bottom - top) / 5.0
+
+    def _watch_gold_diff(self):
+        """Daemon thread: the spent-gold overlay. While a game runs it reads
+        the Live Client Data API (every 3 s; twice a second while shown). The
+        panel shows only while the scoreboard key is held with the game window
+        in front, and it is a click-through window that never takes focus.
+        The key is only read (GetAsyncKeyState), never swallowed."""
+        import gold_overlay as go
+        go.dpi_aware_thread()          # window rectangles in real pixels
+        u = ctypes.WinDLL("user32")
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        exe_of: dict = {}
+
+        def game_window():
+            hwnd = u.GetForegroundWindow()
+            if not hwnd:
+                return None
+            pid = ctypes.wintypes.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            name = exe_of.get(pid.value)
+            if name is None:
+                try:
+                    name = psutil.Process(pid.value).name()
+                except Exception:
+                    name = ""
+                exe_of[pid.value] = name
+            return hwnd if name.lower() == "league of legends.exe" else None
+
+        overlay = painter = None
+        data, fetched, shown_key, img = None, 0.0, None, None
+        hold_t0, hold_geo, grabs, last_rel = None, None, 0, None
+        while True:
+            try:
+                cfg = self.cfg
+                if not cfg.get("goldDiffEnabled", True):
+                    if overlay and overlay.visible:
+                        overlay.hide()
+                    time.sleep(0.5)
+                    continue
+                mods, vk = _overlay_parse_combo(str(cfg.get("goldDiffKey") or "Tab"))
+                held = bool(vk) and bool(u.GetAsyncKeyState(vk) & 0x8000) and \
+                    all(bool(u.GetAsyncKeyState(m) & 0x8000) for m in mods)
+                game = game_window() if held else None
+                now = time.monotonic()
+                if now - fetched >= (0.5 if game else 3.0):
+                    fetched = now
+                    data = self._gold_fetch()
+                    if data and not game:
+                        self.ddragon.item_costs()   # prices ready before the first look
+                m = self._gold_model(data) if (game and data) else None
+                if not game:
+                    hold_t0, hold_geo, grabs, last_rel = None, None, 0, None
+                show = None
+                if m and m["rows"]:
+                    r = ctypes.wintypes.RECT()
+                    u.GetWindowRect(game, ctypes.byref(r))
+                    rect = (r.left, r.top, r.right, r.bottom)
+                    wkey = f"{r.right - r.left}x{r.bottom - r.top}"
+                    boards = cfg.setdefault("goldDiffBoards", {})
+                    saved = boards.get(wkey)      # [x, top, row] inside the window
+                    if hold_t0 is None:
+                        # the spot is fixed for the whole hold: it never
+                        # moves or resizes while the key is down
+                        hold_t0, hold_geo, grabs, last_rel = now, saved, 0, None
+                    # Two looks a hold, once the key has been down 0.5 s (the
+                    # board grows out from its middle as it opens); a reading
+                    # counts when both agree. A mis-read divider (half-open
+                    # board, or part of the faint line lost against a bright
+                    # scene) always comes out SHORTER than the real one, so
+                    # the longest stable reading for this window size wins
+                    # and a shorter one never replaces it. Settings → "Find
+                    # the scoreboard again" forgets it (after a HUD-scale
+                    # change). A new spot applies from the next press.
+                    limit = 2 if saved else 6
+                    if grabs < limit and now - hold_t0 >= 0.5 + 0.15 * grabs:
+                        grabs += 1
+                        found = self._gold_find_board(rect)
+                        rel = ([found[0] - r.left, found[1] - r.top, round(found[2], 1)]
+                               if found else None)
+                        if rel and last_rel and all(abs(a - b) <= 2
+                                                    for a, b in zip(rel, last_rel)):
+                            grabs = limit
+                            if saved is None or rel[2] * 5 > saved[2] * 5 + 2:
+                                boards[wkey] = rel
+                                save_config(cfg)
+                                _dbg(f"[gold] scoreboard divider at {rel} in a {wkey} window")
+                            if hold_geo is None:
+                                hold_geo = rel
+                        last_rel = rel
+                        if grabs >= limit and hold_geo is None and saved is None:
+                            _dbg(f"[gold] scoreboard divider not found in {wkey}; "
+                                 f"using the default spot")
+                    if hold_geo:
+                        show = (r.left + hold_geo[0], r.top + hold_geo[1], hold_geo[2])
+                    elif grabs >= 6:
+                        hold_geo = list(go.board_in(rect))
+                        hold_geo = [hold_geo[0] - r.left, hold_geo[1] - r.top, hold_geo[2]]
+                        show = (r.left + hold_geo[0], r.top + hold_geo[1], hold_geo[2])
+                if show:
+                    cx, top, row = show
+                    try:
+                        size = float(cfg.get("goldDiffSize") or 1.0)
+                    except (TypeError, ValueError):
+                        size = 1.0
+                    if painter is None:
+                        painter = go.BoardPainter(None, 1.0)
+                    if overlay is None:
+                        overlay = go.LayeredOverlay()
+                    k = (repr(m), round(row, 1), size)
+                    if k != shown_key:
+                        img, shown_key = painter.column(m, row, size), k
+                    pic, ox, oy = img          # divider x / divider top inside it
+                    overlay.show(pic, int(cx - ox), int(top - oy))
+                elif overlay and overlay.visible:
+                    overlay.hide()
+                time.sleep(0.03 if data else 0.25)
+            except Exception as e:
+                _dbg(f"[gold] {e}")
+                time.sleep(1.0)
+
     def _make_keybind_button(self, parent, cfg_key: str):
         """A 'press a key' capture button bound to cfg[cfg_key] (a combo string
         such as 'Ctrl+Z'). Click it, press the key (hold Ctrl/Alt/Shift for a
@@ -9021,7 +9426,7 @@ class App(tk.Tk):
             tk.Label(w,
                      text="Click, then press any key:\n"
                           "  A–Z  ·  0–9  ·  F1–F12\n"
-                          "  Home  ·  End  ·  Insert  ·  Delete  ·  PgUp  ·  PgDn\n\n"
+                          "  Home  ·  End  ·  Insert  ·  Delete  ·  PgUp  ·  PgDn  ·  Tab\n\n"
                           "Hold Ctrl, Alt, or Shift for combos (e.g. Ctrl+Z)\n"
                           "Press Esc to clear the keybind",
                      bg=TIP_BG, fg=TEXT, font=FONT_SMALL,
@@ -9070,28 +9475,10 @@ class App(tk.Tk):
             self.cfg["neekoSoundEnabled"] = self._neeko_sound_var.get()
         if hasattr(self, "_neeko_vol_var"):
             self.cfg["neekoSoundVolume"] = self._neeko_vol_var.get()
-        if hasattr(self, "_tft_fix_var"):
-            self.cfg["tftFixEnabled"] = self._tft_fix_var.get()
         if hasattr(self, "_ban_scouting_var"):
             self.cfg["autoBanScouting"] = self._ban_scouting_var.get()
         save_config(self.cfg)
         self.log("Config saved.")
-
-    def _on_restore_tft(self):
-        if self._engine.restore_tft_settings():
-            self.log("TFT click setting restored to normal.")
-        else:
-            self.log("Nothing to restore — no TFT override is active.")
-        self._update_tft_status(reschedule=False)
-
-    def _update_tft_status(self, reschedule=True):
-        if hasattr(self, "_tft_status_var"):
-            pending = self._engine._tft_saved_click_value
-            self._tft_status_var.set(
-                f"Override active (will restore to {pending})"
-                if pending is not None else "No override pending")
-        if reschedule:
-            self.after(1000, self._update_tft_status)
 
     def _manual_update_check(self):
         """Settings button: check GitHub for a newer release and, if found,

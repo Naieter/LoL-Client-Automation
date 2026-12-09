@@ -22,7 +22,7 @@ Grab the latest release from the [Releases page](https://github.com/Naieter/LoL-
 - **Auto Pick** — locks your champion from a per-role priority list (configurable delay)
 - **Auto Pre-Pick** — hovers your champion during the planning phase
 - **Auto Ban** — bans from your per-role ban list (configurable delay); perma-ban list always goes first regardless of role
-- **Auto Runes** — imports meta rune pages and summoner spells from op.gg for your locked champion — summoner spells land on your preferred keys (Settings → Summoner Spell Keys, e.g. Flash always on F)
+- **Auto Runes** — imports meta rune pages and summoner spells from op.gg for your locked champion — summoner spells land on your preferred keys (Settings → Champ Select, e.g. Flash always on F)
 
 ### ARAM
 ARAM has no bans and no pick turns — the client deals you a champion and the bench is the only choice. The tool handles that from a single **ARAM priority list** (Champions → ARAM tab, up to 15 champions):
@@ -43,6 +43,18 @@ A floating panel with the recommended **build path** for the champion loaded on 
 - Always on top, draggable, never takes focus from the game; remembers where you left it
 - Optionally pops up on its own when the game starts, and hides itself when the game ends
 - In-game it needs **Borderless** or **Windowed** mode — exclusive Fullscreen hides every overlay on Windows
+
+### Gold Difference
+Hold the scoreboard key (**Tab**) in a game and every lane row of the scoreboard gets a badge showing how much more gold one of the two lane opponents has spent on items.
+
+- The badge sits in the empty band along the top of the row (clear of the items and trinket), its box centred on the scoreboard's middle line and its tip pointing at the bigger spender, with the gap written in it
+- Its colour is how good that is for your team: green when your player has spent more, red when theirs has, grey when even, deeper the bigger the gap
+- A team badge just under the kill counter does the same for the whole team
+- Items are priced at their full cost (components included), times the stack count, from the items each player holds — the same items the scoreboard shows. Consumables (potions, control wards, elixirs) are left out
+- It finds the scoreboard on screen the first time you hold the key (from its centre line), so it follows your HUD scale, and remembers it for that window size
+- Lanes come from Riot's positions; in modes without them they're worked out like the Scouting tab's (Smite, other spells, the champion, what each player usually plays). Arena has no badges
+- Read-only and click-through: it only reads the key (never swallows it), shows only while the game window is in front, and never takes focus
+- Needs **Borderless** or **Windowed** mode like the other overlays
 
 ### Party Ready-Up
 Coordinate queue with your party — everyone marks themselves ready in the tool and the leader's client starts the queue automatically when all tool users are ready.
@@ -72,7 +84,7 @@ A local REST API lets a Stream Deck (or any HTTP client) trigger actions:
 | `GET /build-overlay` | Toggle the build overlay |
 | `GET /status` | JSON: current phase, game mode, ready state, party counts |
 
-Enable it in **Settings → Stream Deck API** by entering a port (e.g. `8778`). Set to `0` to disable. Requires restart after changing the port.
+Enable it in **Settings → App → Stream Deck API** by entering a port (e.g. `8778`). Set to `0` to disable. Requires restart after changing the port.
 
 **Stream Deck setup:** add a "Website" button pointed at `http://127.0.0.1:8778/ready-up`.
 
@@ -82,6 +94,9 @@ Enable it in **Settings → Stream Deck API** by entering a port (e.g. `8778`). 
 - **System tray** — minimizes to tray; can launch hidden at Windows startup
 - **Ultimate Bravery** — rolls a random available champion during champion select
 - **Scouting (beta)** — Porofessor-style lobby intel for both teams whenever the client exposes them: custom lobbies list both sides, champ select includes the enemy team unless Riot hides names for that queue, and the live game always shows all ten
+- **Lane board** — once both teams are known the Scouting tab is a matchup board: one row per lane (top, jungle, mid, bot, support) with your player on the left and their opponent on the right. Each card shows the champion portrait over its splash art, a lane badge, summoner spells, rank with a tier gem, their last 10 results as green/red squares and their most-played champions with win rates. Lanes come from Riot's positions when the queue has them; otherwise they're worked out from Smite and other spells, the champion and what each player usually plays. The page is painted as one picture and swapped in whole, so it never blinks while data loads
+- **Fits the window, no scrolling** — the Scouting page always fits the window it's in and picks how much to show from the room it has. A small window shows who each player is, their rank, recent form and a few key numbers; bigger windows add their top tags, then weak spots and strengths, then notes and the funny tags, and fullscreen adds stat tiles and each champion's games
+- **Holds still during the game** — new player data arrives only during the loading screen. When the game clock starts the page is frozen for the rest of the game; anything that comes in later is kept out of sight until the game ends (Refresh shows it sooner)
 - **Gameplay scouting** — each scouted player's last 10 Summoner's Rift games are read from the League client itself, including the minute-by-minute timelines, so the card shows how they actually play: a row of stat tiles, green or red against the norm for their role (record, KDA, deaths before 10 min, first bloods given, CS at 10 and gold at 15 against their lane opponent, kill participation, damage share, vision), then short tags grouped as Weak spots, Strengths and Notes for whatever is unusual for the roles they play. Tags include 🎁 gives first blood, 🪦 dies early, 🥩 gets solo-killed, 🧲 gank magnet, 🥊 lane bully, 🗺 which lane a jungler ganks first, 🛼 roams, 🤡 throws leads, 🧗 comes back from behind, 🏳 surrenders fast, 🍿 spectator, 💥 the carry, 🦇 plays blind, 🏗 split pusher and the player's record on the champion they're locked onto. Every tag compares the player with what's normal for their role, so one early death (normal in 70% of games) is never a story. Who they duo with is still shown, last
 - **Ban suggestions** — in lobby and champ select the Scouting tab ranks the top 5 champions to ban against the scouted enemies, weighted toward players with narrow champion pools (a one-trick's champion counts far more than the same champion in a wide pool; champions they actually win on count more; already banned or locked champions are skipped). Riot hides enemy identities in ranked solo/flex champ select, so suggestions appear where the enemy roster is visible: Clash, custom and tournament-draft lobbies
 
@@ -104,7 +119,7 @@ Champions in the perma-ban list are always banned first, before role-specific ba
 
 ### Configuring Delays
 
-All delays are in **Settings → Timings**. Setting a delay of `0` acts immediately. The default is 3 seconds before lock/ban.
+All delays are on the **Dashboard** (the ⏱ next to each automation). Setting a delay of `0` acts immediately. The default is 3 seconds before lock/ban.
 
 ---
 
@@ -129,7 +144,7 @@ To use a different port: `LOL_Relay.exe 9000`
 
 ### Step 2 — Everyone: Enter the Relay URL
 
-In the client tool: **Settings → Party Ready-Up → Relay URL**, enter the URL the host gave you (e.g. `http://192.168.1.50:8777`). Make sure **Enabled** is checked.
+In the client tool: **Settings → Party Ready-Up → Relay URL**, enter the URL the host gave you (e.g. `http://192.168.1.50:8777`). Make sure **Use party ready-up** is checked.
 
 ### Step 3 — Using Ready Up
 
@@ -144,12 +159,35 @@ The overlay button over the League client shows the current state and lets you t
 
 ## Settings Reference
 
-### Overlay
+The Settings tab's cards follow a match: lobby → champ select → in game → the app itself. Most settings save the moment you change them.
+
+### Party Ready-Up
 | Setting | Default | Description |
 |---|---|---|
-| Show overlay | On | Show the floating overlay button over the League client |
-| Toggle keybind | None | Global key (or combo) to toggle the overlay on/off |
-| Reset overlay position | — | Move the overlay back to its default position |
+| Use party ready-up | On | Enable relay-based party coordination |
+| Relay URL | — | URL of the relay server (e.g. `http://192.168.1.50:8777`) |
+| Show the ready-up button over the League client | On | The floating ready-up button over the client |
+| Toggle keybind | None | Global key (or combo) to show/hide that button |
+| Reset button position | — | Move the button back to its default position |
+| Neeko's friendly ready-up reminder | On | Plays after 30 s when everyone else in the party who uses the tool is ready |
+| Volume | 80% | Reminder volume (🔊 plays it) |
+
+### Auto-Accept Invites
+| Setting | Default | Description |
+|---|---|---|
+| Accept lobby invites | Off | Auto-accept invites from friends |
+| Friends only | — | Comma-separated `Name#Tag` list; blank = any friend |
+
+### Champ Select
+| Setting | Default | Description |
+|---|---|---|
+| Ranked 5s: auto-ban from scouting | On | In Ranked 5s, Auto Ban takes the Scouting tab's top ban suggestion first (ahead of permabans and role bans) |
+| D key | Any | Spell that always goes on D when an imported pair includes it |
+| F key | Any | Spell that always goes on F when an imported pair includes it (e.g. Flash on F) |
+
+Ranked 5s shows the enemy team in champ select, so the tool scouts them and bans what those players actually play, weighted toward narrow champion pools. Enemies who already locked a champion stop counting, which keeps the second ban phase pointed at players still to pick. If enemy stats are still loading, the ban waits for them until the last seconds of the turn; with no data it falls back to your ban lists.
+
+Summoner spell keys: applies to the automatic import on lock-in and to the Builds tab's Apply button. It only reorders the pair: it never changes which two spells are imported.
 
 ### Build Overlay
 | Setting | Default | Description |
@@ -159,56 +197,36 @@ The overlay button over the League client shows the current state and lets you t
 | Pop up automatically when the game starts | Off | Show it on game start; it hides itself when the game ends |
 | Reset build overlay position | — | Move the panel back to the top-left default |
 
-### ARAM (Dashboard)
+### Gold Difference
+| Setting | Default | Description |
+|---|---|---|
+| Gold overlay on the scoreboard (on/off) | On | The in-game scoreboard badges described above; also in the tray icon's menu as **Gold overlay**, so it can be switched without opening the window |
+| Scoreboard key | Tab | The key that shows it while held (match League's scoreboard key) |
+| Size | Normal | Small / Normal / Large (it also scales with the game window) |
+| Find the scoreboard again | — | Forgets the measured scoreboard spot; use it after changing the HUD scale. The tool measures once Tab has been held half a second, and a reading only ever replaces a smaller one, so quick taps never resize the badges |
+
+### App
+| Setting | Default | Description |
+|---|---|---|
+| Launch at Windows startup | Off | Start hidden in the system tray when Windows starts |
+| Check for Updates | — | Looks for a newer release now |
+| Stream Deck API port | 0 (off) | Local REST API port; `0` = disabled; restart to apply |
+
+### On the Dashboard (not the Settings tab)
+
+#### ARAM
 | Setting | Default | Description |
 |---|---|---|
 | Swap | On | Swap with a higher-priority champion on the bench |
 | Reroll | On | Reroll when nothing on your ARAM list is in hand or on the bench |
 
-### Ranked 5s
-| Setting | Default | Description |
-|---|---|---|
-| Auto-ban from scouting | On | In Ranked 5s, Auto Ban takes the Scouting tab's top ban suggestion first (ahead of permabans and role bans) |
-
-Ranked 5s shows the enemy team in champ select, so the tool scouts them and bans what those players actually play, weighted toward narrow champion pools. Enemies who already locked a champion stop counting, which keeps the second ban phase pointed at players still to pick. If enemy stats are still loading, the ban waits for them until the last seconds of the turn; with no data it falls back to your ban lists.
-
-### Summoner Spell Keys
-| Setting | Default | Description |
-|---|---|---|
-| D key | Any | Spell that always goes on D when an imported pair includes it |
-| F key | Any | Spell that always goes on F when an imported pair includes it (e.g. Flash on F) |
-
-Applies to the automatic import on lock-in and to the Builds tab's Apply button. It only reorders the pair: it never changes which two spells are imported.
-
-### Party Ready-Up
-| Setting | Default | Description |
-|---|---|---|
-| Enabled | On | Enable relay-based party coordination |
-| Relay URL | — | URL of the relay server (e.g. `http://192.168.1.50:8777`) |
-
-### Auto-Accept Invites
-| Setting | Default | Description |
-|---|---|---|
-| Accept lobby invites | Off | Auto-accept invites from friends |
-| Friends only | — | Comma-separated `Name#Tag` list; blank = any friend |
-
-### Timings
+#### Timings
 | Setting | Default | Description |
 |---|---|---|
 | Accept delay | 0s | Wait before accepting a ready check |
 | Pre-pick delay | 0.5s | Wait into champ select before hovering pre-pick |
 | Pick delay | 3s | Wait after your pick turn starts before locking in |
 | Ban delay | 3s | Wait after your ban turn starts before banning |
-
-### Stream Deck API
-| Setting | Default | Description |
-|---|---|---|
-| Port | 0 (off) | Local REST API port; `0` = disabled |
-
-### Startup
-| Setting | Default | Description |
-|---|---|---|
-| Launch at Windows startup | Off | Start hidden in the system tray when Windows starts |
 
 ---
 
