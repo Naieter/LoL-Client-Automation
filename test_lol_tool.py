@@ -2014,6 +2014,120 @@ class TestGoldDiff(unittest.TestCase):
         host._tray.update_menu.assert_called_once()              # tray tick follows
 
 
+class TestQuietWhenIdle(unittest.TestCase):
+    """With no client the tool used to log an error every 3 s and the overlay
+    trace every 0.6 s (6 MB in 12 h, 2026-12-09)."""
+
+    def test_overlay_trace_only_logs_changes(self):
+        ov = lol_tool.LCUOverlay.__new__(lol_tool.LCUOverlay)
+        ov._phase = ""
+        ov._app = MagicMock()
+        ov._app.cfg = {"overlayEnabled": True}
+        ov._win = MagicMock()
+        with patch.object(lol_tool, "_dbg") as dbg:
+            for _ in range(5):
+                ov._traced_refresh()
+            self.assertEqual(dbg.call_count, 2)          # phase + withdraw, once
+            ov._phase = "Lobby"
+            ov._find_lcu = lambda: None
+            ov._traced_refresh()
+            self.assertGreater(dbg.call_count, 2)        # a change is logged
+
+    def test_scouting_waits_for_a_client(self):
+        host = MagicMock()
+        host._connected = False
+        calls = []
+
+        def fake_sleep(sec):
+            calls.append(sec)
+            if len(calls) >= 3:
+                raise SystemExit
+        with patch.object(lol_tool.time, "sleep", fake_sleep), \
+                patch.object(lol_tool, "_dbg") as dbg:
+            with self.assertRaises(SystemExit):
+                lol_tool.App._watch_scouting(host)
+        host._lcu.get.assert_not_called()
+        dbg.assert_not_called()
+
+
+class TestDodge(unittest.TestCase):
+    """2026-12-09, on two PCs: after someone dodged, automation stopped — no
+    auto-accept, no ban, no pick in the next champ select."""
+
+    def _engine(self):
+        state = {"phase": "ChampSelect", "cs": None}
+
+        def get(ep, *a, **k):
+            if ep == "/lol-gameflow/v1/gameflow-phase":
+                return _FakeResp(200, state["phase"])
+            if ep == "/lol-gameflow/v1/session":
+                return _FakeResp(200, {"phase": state["phase"], "gameData": {"queue": {}}})
+            if ep == "/lol-champ-select/v1/session":
+                return _FakeResp(200, state["cs"]) if state["cs"] else _FakeResp(404)
+            return _FakeResp(404)
+        lcu = MagicMock()
+        lcu.get.side_effect = get
+        cfg = {"autoAccept": True, "acceptDelay": 0, "autoBan": False, "autoPick": False,
+               "autoPrePick": False, "autoRunes": False, "autoSpells": False,
+               "autoItems": False}
+        logs = []
+        eng = lol_tool.AutoEngine(lcu, lambda: cfg, logs.append)
+        eng._handle_invites = lambda c: None
+        eng._handle_party_ready = lambda: None
+        eng._log_champ_select_debug = lambda: None
+        return eng, lcu, state, logs
+
+    @staticmethod
+    def _cs(gid):
+        return {"gameId": gid, "localPlayerCellId": 0, "myTeam": [], "theirTeam": [],
+                "actions": [], "bans": {}, "timer": {"phase": "BAN_PICK"}}
+
+    def _accepted(self, lcu):
+        return any(c[0][0] == "/lol-matchmaking/v1/ready-check/accept"
+                   for c in lcu.post.call_args_list)
+
+    def test_a_leftover_session_after_a_dodge_does_not_pin_champ_select(self):
+        eng, lcu, state, _ = self._engine()
+        state["cs"] = self._cs(111)
+        eng._tick()
+        self.assertEqual(eng._last_phase, "ChampSelect")
+        eng._done_actions.add(1)                    # our ban in the dodged select
+        # someone dodges: back in queue, but the dead session still answers
+        for ph in ("Matchmaking", "Lobby", "ReadyCheck"):
+            state["phase"] = ph
+            eng._tick()
+            self.assertEqual(eng._last_phase, ph)
+        self.assertTrue(self._accepted(lcu))        # the queue pop is accepted
+        state["phase"], state["cs"] = "ChampSelect", self._cs(222)
+        eng._tick()
+        self.assertEqual(eng._last_phase, "ChampSelect")
+        self.assertNotIn(1, eng._done_actions)      # the new select starts fresh
+
+    def test_a_missed_phase_change_still_starts_the_new_select_fresh(self):
+        eng, lcu, state, logs = self._engine()
+        state["cs"] = self._cs(111)
+        eng._tick()
+        eng._done_actions.update({1, 2})
+        state["cs"] = self._cs(222)                 # never saw it leave ChampSelect
+        eng._tick()
+        self.assertEqual(eng._done_actions, set())
+        self.assertTrue(any("starting fresh" in m for m in logs))
+
+    def test_a_lying_lobby_phase_during_a_real_champ_select_is_still_overridden(self):
+        eng, lcu, state, _ = self._engine()
+        state["phase"], state["cs"] = "Lobby", self._cs(333)   # never confirmed
+        eng._tick()
+        self.assertEqual(eng._last_phase, "ChampSelect")
+
+    def test_matchmaking_and_ready_check_are_never_overridden(self):
+        eng, lcu, state, _ = self._engine()
+        state["cs"] = self._cs(444)
+        for ph in ("Matchmaking", "ReadyCheck"):
+            state["phase"] = ph
+            eng._tick()
+            self.assertEqual(eng._last_phase, ph)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
@@ -2041,6 +2155,8 @@ if __name__ == "__main__":
         TestClientHistoryScouting,
         TestPaintedScouting,
         TestGoldDiff,
+        TestQuietWhenIdle,
+        TestDodge,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

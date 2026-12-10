@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.26.0"
+APP_VERSION = "1.26.1"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -1825,6 +1825,14 @@ class AutoEngine:
         self._aram_last_act      = 0.0   # monotonic of the last swap/reroll (throttle)
         self._aram_champ         = 0     # champion currently in hand
         self._aram_champ_since   = 0.0   # monotonic when it last changed (import settle)
+        # Champ selects are told apart by the session's gameId. A dodge ends a
+        # champ select early, and the next one reuses the same action ids, so
+        # without this a missed phase change left the next select "already
+        # done": no accept, no ban, no pick (2026-12-09, two PCs).
+        self._cs_game_id = None          # gameId of the champ select being handled
+        self._confirmed_cs_ids: set = set()   # gameIds gameflow itself called ChampSelect
+        self._gf_said_cs = False         # gameflow (not the override) says ChampSelect
+        self._stale_cs_logged = None     # gameId of a leftover session already logged
 
     def start(self):
         self._stop.clear()
@@ -1880,12 +1888,29 @@ class AutoEngine:
         # in the wild reporting 'Lobby' through an entire champ select, which
         # silently disabled prepick/ban/pick. The champ-select session endpoint
         # answering 200 IS champ select, no matter what gameflow claims.
-        if phase != "ChampSelect":
+        # Only when gameflow says Lobby/None (the lie seen in the wild): a
+        # Matchmaking / ReadyCheck / in-game phase is never champ select. And a
+        # champ select gameflow itself already reported is over once gameflow
+        # moves on — after a dodge its session can linger, and overriding with
+        # it pinned the tool in that dead champ select.
+        self._gf_said_cs = (phase == "ChampSelect")
+        if phase in ("Lobby", "None", ""):
             cs = self._lcu.get("/lol-champ-select/v1/session")
             if cs.status_code == 200:
-                _dbg(f"[phase] gameflow says {phase!r} but the champ-select "
-                     f"session is live — overriding to ChampSelect")
-                phase = "ChampSelect"
+                try:
+                    gid = int((cs.json() or {}).get("gameId") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    gid = 0
+                if gid and gid in self._confirmed_cs_ids:
+                    if self._stale_cs_logged != gid:
+                        self._stale_cs_logged = gid
+                        _dbg(f"[phase] gameflow says {phase!r}; the champ-select "
+                             f"session still answers but game {gid} already "
+                             f"ended (dodge) — trusting gameflow")
+                else:
+                    _dbg(f"[phase] gameflow says {phase!r} but the champ-select "
+                         f"session is live — overriding to ChampSelect")
+                    phase = "ChampSelect"
 
         # Trace the raw phase sources (on change only) so a stuck or lying
         # endpoint is visible in debug.log instead of silently doing nothing.
@@ -1905,29 +1930,7 @@ class AutoEngine:
             if self._on_phase:
                 self._on_phase(phase)   # UI: grey the Ready Up button in champ select
             if phase == "ChampSelect":
-                self._done_actions.clear()
-                self._action_start.clear()
-                self._prepicked.clear()
-                self._tool_hovers.clear()
-                self._user_pick.clear()
-                self._pick_rejected.clear()
-                self._ban_hovered.clear()
-                self._ban_attempt.clear()
-                self._lock_sent.clear()
-                self._runes_key      = None
-                self._items_key      = None
-                self._last_role      = None
-                self._last_state_key = None   # force [tick] on first poll
-                self._aram_initial      = None
-                self._aram_user_choice  = None
-                self._aram_tool_targets = set()
-                self._aram_pending      = 0.0
-                self._aram_last_act     = 0.0
-                self._aram_champ        = 0
-                self._aram_champ_since  = 0.0
-                self._champ_select_start = time.monotonic()  # for pre-pick delay
-                # A game started — the ready cycle is done; clear my ready state.
-                self._i_am_ready = False
+                self._reset_champ_select_state()
                 self._log_champ_select_debug()
             if phase == "Lobby":
                 self._queue_started     = False
@@ -1967,6 +1970,33 @@ class AutoEngine:
             self._handle_party_ready()
 
         # Invite handling already ran above for idle/lobby phases.
+
+    def _reset_champ_select_state(self):
+        """Forget everything done in the last champ select."""
+        self._done_actions.clear()
+        self._action_start.clear()
+        self._prepicked.clear()
+        self._tool_hovers.clear()
+        self._user_pick.clear()
+        self._pick_rejected.clear()
+        self._ban_hovered.clear()
+        self._ban_attempt.clear()
+        self._lock_sent.clear()
+        self._runes_key      = None
+        self._items_key      = None
+        self._last_role      = None
+        self._last_state_key = None   # force [tick] on first poll
+        self._aram_initial      = None
+        self._aram_user_choice  = None
+        self._aram_tool_targets = set()
+        self._aram_pending      = 0.0
+        self._aram_last_act     = 0.0
+        self._aram_champ        = 0
+        self._aram_champ_since  = 0.0
+        self._champ_select_start = time.monotonic()  # for pre-pick delay
+        # A game started — the ready cycle is done; clear my ready state.
+        self._i_am_ready = False
+        self._cs_game_id = None
 
     # ── Diagnostics ───────────────────────────────────────────────────────────
     def _log_champ_select_debug(self):
@@ -2008,6 +2038,18 @@ class AutoEngine:
         if r.status_code != 200:
             return
         session = r.json()
+        try:
+            gid = int(session.get("gameId") or 0)
+        except (TypeError, ValueError):
+            gid = 0
+        if gid:
+            if self._gf_said_cs:
+                self._confirmed_cs_ids.add(gid)
+            if self._cs_game_id is not None and gid != self._cs_game_id:
+                self._log("New champ select (the last one ended early) — starting fresh.")
+                self._reset_champ_select_state()
+                self._champ_select_start = time.monotonic()
+            self._cs_game_id = gid
 
         # ARAM (any bench lobby): no bans and no pick turns — the client deals
         # a champion and the bench is the only choice. The draft logic below
@@ -4608,7 +4650,7 @@ class LCUOverlay:
     # ── phase + visibility ────────────────────────────────────────────────────
     def set_phase(self, phase: str):
         self._phase = phase
-        self._refresh()
+        self._traced_refresh()
 
     # ── Click-through / auto-hide management ─────────────────────────────────
     _GWL_EXSTYLE       = -20
@@ -4707,26 +4749,39 @@ class LCUOverlay:
 
     # ── Refresh loop ──────────────────────────────────────────────────────────
     def _tick(self):
-        self._refresh()
+        self._traced_refresh()
         # Faster tick in graph mode for smooth scrolling; slower otherwise
         delay = 600
         self._app.after(delay, self._tick)
 
+    def _traced_refresh(self):
+        """_refresh, with its trace going to the debug log only when it
+        differs from the last one: unchanged, it used to add ~1 MB an hour
+        (2026-12-09)."""
+        self._trace = []
+        try:
+            self._refresh()
+        finally:
+            if self._trace != getattr(self, "_last_trace", None):
+                for line in self._trace:
+                    _dbg(line)
+                self._last_trace = self._trace
+
     def _refresh(self):
         phase = self._phase
-        _dbg(f"refresh: phase={phase!r}")
+        self._trace.append(f"refresh: phase={phase!r}")
         if not self._app.cfg.get("overlayEnabled", True):
             self._win.withdraw()
-            _dbg("refresh: withdraw (overlay disabled)")
+            self._trace.append("refresh: withdraw (overlay disabled)")
             return
         if phase not in ("Lobby", "Matchmaking", "ReadyCheck"):
             self._win.withdraw()
-            _dbg("refresh: withdraw (bad phase)")
+            self._trace.append("refresh: withdraw (bad phase)")
             return
         hwnd = self._find_lcu()
         if not hwnd or ctypes.windll.user32.IsIconic(hwnd):
             self._win.withdraw()
-            _dbg("refresh: withdraw (no hwnd or iconic)")
+            self._trace.append("refresh: withdraw (no hwnd or iconic)")
             return
 
         # Hide if another app's window is covering the centre of the League client.
@@ -4776,7 +4831,7 @@ class LCUOverlay:
                 if (fg_rect.left <= lc_cx <= fg_rect.right and
                         fg_rect.top <= lc_cy <= fg_rect.bottom):
                     self._win.withdraw()
-                    _dbg("refresh: withdraw (fg window covering league centre)")
+                    self._trace.append("refresh: withdraw (fg window covering league centre)")
                     return
 
         relay_on   = bool(getattr(self._app, "_relay_connected", False))
@@ -4785,39 +4840,39 @@ class LCUOverlay:
         ping_s     = f"  {ping}ms" if ping is not None else "  ---ms"
         eng        = self._app._engine
         party_size = getattr(eng, "_party_size", 0)
-        _dbg(f"refresh: relay_on={relay_on} ready_up={ready_up} ping={ping} party_size={party_size}")
+        self._trace.append(f"refresh: relay_on={relay_on} ready_up={ready_up} ping={ping} party_size={party_size}")
 
         if phase == "ReadyCheck":
             self._win.withdraw()
-            _dbg("refresh: withdraw (ReadyCheck)")
+            self._trace.append("refresh: withdraw (ReadyCheck)")
             return
 
         # Hide when not in a lobby — applies regardless of relay status.
         if party_size == 0:
             self._win.withdraw()
-            _dbg("refresh: withdraw (party_size=0, not in lobby)")
+            self._trace.append("refresh: withdraw (party_size=0, not in lobby)")
             return
 
         if not relay_on or not ready_up:
             # In a lobby but relay off or feature disabled — small ping only.
             self._set_btn(f"{ping}ms" if ping is not None else "---ms",
                           "find", small=True)
-            _dbg("refresh: show small ping (relay off or ready_up off)")
+            self._trace.append("refresh: show small ping (relay off or ready_up off)")
         else:
             rc    = getattr(eng, "_ready_count",  0)
             pc    = getattr(eng, "_present_count", 0)
             i_rdy = getattr(eng, "_i_am_ready",   False)
-            _dbg(f"refresh: party_size={party_size} pc={pc} rc={rc}")
+            self._trace.append(f"refresh: party_size={party_size} pc={pc} rc={rc}")
             if party_size >= 2 and pc > 1:
                 # Multi-person party with at least one other tool user.
                 self._set_btn(f"READY UP  [{rc}/{pc}]{ping_s}",
                               "ready" if i_rdy else "notready")
-                _dbg(f"refresh: show READY UP [{rc}/{pc}]")
+                self._trace.append(f"refresh: show READY UP [{rc}/{pc}]")
             else:
                 # Solo in lobby OR in party but no other tool users.
                 self._set_btn(f"{ping}ms" if ping is not None else "---ms",
                               "find", small=True)
-                _dbg(f"refresh: show small ping (party_size={party_size} pc={pc})")
+                self._trace.append(f"refresh: show small ping (party_size={party_size} pc={pc})")
 
         rect  = self._lcu_rect(hwnd)
         scale = self._dpi_scale()
@@ -6309,6 +6364,9 @@ class App(tk.Tk):
         live game always has all ten. Daemon thread."""
         last_key = None
         while True:
+            if not getattr(self, "_connected", False):
+                time.sleep(3.0)          # no client: nothing to ask yet
+                continue
             try:
                 phase = ""
                 r = self._lcu.get("/lol-gameflow/v1/gameflow-phase")
