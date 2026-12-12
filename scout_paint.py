@@ -67,6 +67,15 @@ LEVELS = (
 )
 MAX_LEVEL = len(LEVELS) - 1
 WIDE_CARD = 600          # px (at 96 dpi): narrower cards are "compact"
+# A big window zooms the whole page (text, pictures, spacing) rather than
+# spreading small text over empty space: the biggest zoom at which at least
+# ZOOM_FLOOR_LEVEL still fits wins (full screen at 1440p ≈ 1.7×, 2026-12-11:
+# "The writing on the scouting report is too small … expect full screen").
+ZOOM_FLOOR_LEVEL = 4     # weak / strong / notes rows and a line of numbers
+ZOOM_MAX = 2.2
+ZOOM_STEP = 0.05
+# the narrowest page (in 96-dpi px) each layout needs before cards go compact
+ZOOM_MIN_WIDTH = {"teams": 2 * WIDE_CARD + 52, "list": WIDE_CARD + 20}
 COMPACT_TILES = ("KDA", "DEATHS <10M", "GOLD @15", "KILL PART.")
 INLINE_LABEL = {"DEATHS <10M": "Early deaths", "GOLD @15": "Gold@15", "KILL PART.": "KP",
                 "FB GIVEN": "FB given", "CS @10": "CS@10", "DMG SHARE": "Dmg",
@@ -127,15 +136,16 @@ class ScoutPainter:
         self._icons, self._banners, self._lanes = {}, {}, {}
         self._layers, self._cards = {}, {}
         self._level = MAX_LEVEL   # detail level of the last page
+        self.hits = []            # hover spots of the last page
         self.set_scale(scale)
 
     # ── basics ────────────────────────────────────────────────────────────────
     def set_scale(self, scale):
-        scale = max(0.75, min(3.0, float(scale or 1.0)))
-        if abs(scale - self.s) > 0.01:
-            self.s = scale
-            for c in (self._fonts, self._glyphs, self._icons, self._banners,
-                      self._lanes, self._layers, self._cards):
+        """Zoom. Pictures are cached by their pixel size and text layouts by
+        zoom, so trying a few zooms per page keeps what was already drawn."""
+        self.s = max(0.75, min(3.0, float(scale or 1.0)))
+        for c in (self._glyphs, self._icons, self._banners, self._lanes):
+            if len(c) > 600:
                 c.clear()
 
     def forget_images(self):
@@ -150,7 +160,7 @@ class ScoutPainter:
         return int(round(v * self.s))
 
     def font(self, weight, size):
-        key = (weight, size)
+        key = (weight, size, self.s)
         f = self._fonts.get(key)
         if f is None:
             try:
@@ -403,26 +413,43 @@ class ScoutPainter:
         return self.tw(txt, font)
 
     # ── a player card ─────────────────────────────────────────────────────────
-    def _tag_items(self, c, kind, shown_tiles, detail):
+    def _tag_items(self, c, kind, shown_tiles, detail, tips=False):
         """[text] of one tag group: a tag that only restates a tile on show is
-        dropped; without `detail` the '(4 of 10)' / '— …' tails go."""
+        dropped; without `detail` the '(4 of 10)' / '— …' tails go. With
+        `tips`, [(text, (full text, why))] for the hover box."""
         out = []
         for it in (c.get("groups") or {}).get(kind) or []:
-            text, tile = (it, None) if isinstance(it, str) else (it[0], it[1])
+            if isinstance(it, str):
+                text, tile, why = it, None, ""
+            else:
+                text, tile = it[0], it[1]
+                why = it[2] if len(it) > 2 else ""
             if tile and tile in shown_tiles:
                 continue
+            full = str(text)
             if not detail:
-                text = re.sub(r" \([^)]*\)$", "", str(text).split(" — ")[0])
-            out.append(text)
+                text = re.sub(r" \([^)]*\)$", "", full.split(" — ")[0])
+            out.append((text, (full, why)) if tips else text)
         return out
 
-    def _pill_rows(self, layer, x0, x1, y, items, max_rows, tf, pill_h, G):
-        """Pills [(text, colour)] flowed left→right from (x0, y), wrapping up to
-        `max_rows`; what doesn't fit collapses into a '+N' pill. Returns the
-        number of rows used."""
+    def _pill_rows(self, layer, x0, x1, y, items, max_rows, tf, pill_h, G, hits=None):
+        """Pills [(text, colour[, (full text, why)])] flowed left→right from
+        (x0, y), wrapping up to `max_rows`; what doesn't fit collapses into a
+        '+N' pill. Each pill's box and tip go into `hits` (for hovering).
+        Returns the number of rows used."""
         s = self.px
         px_, row = x0, 1
-        for i, (txt, color) in enumerate(items):
+
+        def more_pill(i, x, y):
+            w = self._pill(layer, x, y, f"+{len(items) - i}", None, FAINT, tf, pill_h, faint=True)
+            if hits is not None:
+                rest = [(it[2] if len(it) > 2 and it[2] else (it[0], "")) for it in items[i:]]
+                hits.append((x, y, x + w, y + pill_h, f"{len(rest)} more",
+                             "\n\n".join(_split_glyph(full)[1] + (f": {why}" if why else "")
+                                          for full, why in rest)))
+        for i, it in enumerate(items):
+            txt, color = it[0], it[1]
+            tip = it[2] if len(it) > 2 else None
             g, body = _split_glyph(txt)
             gi = self.glyph(g, G, color) if g else None
             if g and gi is None:
@@ -432,7 +459,7 @@ class ScoutPainter:
             more = len(items) - i
             if px_ > x0 and px_ + pw > x1:                      # next row
                 if row == max_rows:
-                    self._pill(layer, px_, y, f"+{more}", None, FAINT, tf, pill_h, faint=True)
+                    more_pill(i, px_, y)
                     break
                 row += 1
                 y += pill_h + s(4)
@@ -440,12 +467,14 @@ class ScoutPainter:
             # the last row keeps room for a "+N" pill when more follow
             reserve = s(38) if (row == max_rows and more > 1) else 0
             if px_ > x0 and px_ + pw + reserve > x1:
-                self._pill(layer, px_, y, f"+{more}", None, FAINT, tf, pill_h, faint=True)
+                more_pill(i, px_, y)
                 break
             room = x1 - px_ - reserve
             if pw > room:                                       # too long: cut it
                 body = self.fit(body, tf, room - extra)
-            self._pill(layer, px_, y, body, gi, color, tf, pill_h)
+            w = self._pill(layer, px_, y, body, gi, color, tf, pill_h)
+            if hits is not None and tip:
+                hits.append((px_, y, px_ + w, y + pill_h, _split_glyph(tip[0])[1], tip[1]))
             px_ += self.tw(body, tf) + extra + s(5)
         return row
 
@@ -454,7 +483,7 @@ class ScoutPainter:
         pictures on a transparent layer, laid out top to bottom, showing what
         detail level `level` allows (see LEVELS)."""
         level = max(0, min(MAX_LEVEL, int(level)))
-        key = (repr(c), w, level)
+        key = (repr(c), w, level, self.s)
         hit = self._layers.get(key)
         if hit:
             return hit
@@ -462,6 +491,7 @@ class ScoutPainter:
         s = self.px
         compact = w < s(WIDE_CARD)
         layer = Image.new("RGBA", (w, s(900)), (0, 0, 0, 0))
+        hits = []                                  # (x0, y0, x1, y1, title, why)
         small_lv = level < 5
         pad = s(7) if small_lv else s(10 if compact else 13)
         x = s(3) + pad
@@ -628,8 +658,11 @@ class ScoutPainter:
             stats = [t for t in stats if t[0] in COMPACT_TILES]
         shown_tiles = set()
         mode = L["stats"]
+        basis = c.get("basis") or None             # [tile text, why] — which games
         if mode and stats and not c.get("bot"):
             shown_tiles = {lab for lab, _v, _m in stats}
+            if basis:
+                stats = [("BASED ON", basis[0], "basis")] + list(stats)
             if mode == "tiles":
                 y += s(2)
                 th = s(36 if compact else 40)
@@ -640,6 +673,17 @@ class ScoutPainter:
                 vf = self.font("b", 13 if compact else 15)
                 for i, (lab, val, mood) in enumerate(stats):
                     x0 = x + i * (tw_ + gap)
+                    if mood == "basis":
+                        bf = self.font("b", 10 if compact else 11)
+                        self.rrect(layer, (x0, y, x0 + tw_, y + th), s(5), rgba("#1a2a3c", 235),
+                                   outline=rgba(GOLD, 110), width=1)
+                        cx = x0 + tw_ / 2
+                        self.text(layer, (cx, y + s(13)), self.fit(lab, lf, tw_ - s(6)), lf,
+                                  FAINT, "ms")
+                        self.text(layer, (cx, y + th - s(8)), self.fit(val, bf, tw_ - s(8)),
+                                  bf, GOLD, "ms")
+                        hits.append((x0, y, x0 + tw_, y + th, "Based on " + val, basis[1]))
+                        continue
                     self.rrect(layer, (x0, y, x0 + tw_, y + th), s(5), rgba("#132538", 225))
                     if mood in MOOD_COLOR:
                         self.rrect(layer, (x0 + s(6), y, x0 + tw_ - s(6), y + s(2)), s(1),
@@ -654,6 +698,11 @@ class ScoutPainter:
                 lf, vf = self.font("s", 8.5), self.font("b", 10.5)
                 sx, shown_tiles = x, set()
                 for lab, val, mood in stats:
+                    if mood == "basis":                 # "6 as Support" in gold
+                        bw = self.text(layer, (sx, y + lh / 2), val, lf, GOLD, "lm")
+                        hits.append((sx, y, sx + bw, y + lh, "Based on " + val, basis[1]))
+                        sx += bw + s(12)
+                        continue
                     short = INLINE_LABEL.get(lab, lab)
                     need = self.tw(short, lf) + s(4) + self.tw(val, vf)
                     if sx + need > right:
@@ -680,17 +729,17 @@ class ScoutPainter:
         G = s(12 if small_lv else (13 if compact else 14))
         shown = False
         if rows == "mixed":                       # one row, weak first, no headers
-            items = [(t, KIND_COLOR["weak"]) for t in self._tag_items(c, "weak", shown_tiles, False)]
-            items += [(t, KIND_COLOR["strong"]) for t in self._tag_items(c, "strong", shown_tiles, False)]
+            items = [(t, KIND_COLOR[k], tip) for k in ("weak", "strong")
+                     for t, tip in self._tag_items(c, k, shown_tiles, False, tips=True)]
             if items:
                 shown = True
-                self._pill_rows(layer, x, right, y, items, 1, tf, pill_h, G)
+                self._pill_rows(layer, x, right, y, items, 1, tf, pill_h, G, hits)
                 y += pill_h + s(3)
         elif rows:
             hf = self.font("b", 7.5)
             head_w = max(self.tw(KIND_TITLE[k][1 if compact else 0], hf) for k in KIND_TITLE) + s(10)
             for kind, max_rows in zip(("weak", "strong", "info"), rows):
-                items = self._tag_items(c, kind, shown_tiles, detail)
+                items = self._tag_items(c, kind, shown_tiles, detail, tips=True)
                 if not items or not max_rows:
                     continue
                 shown = True
@@ -698,13 +747,14 @@ class ScoutPainter:
                 self.text(layer, (x, y + pill_h / 2), KIND_TITLE[kind][1 if compact else 0],
                           hf, color, "lm")
                 used = self._pill_rows(layer, x + head_w, right, y,
-                                       [(t, color) for t in items], max_rows, tf, pill_h, G)
+                                       [(t, color, tip) for t, tip in items], max_rows, tf,
+                                       pill_h, G, hits)
                 y += used * (pill_h + s(4)) - (s(1) if small_lv else -s(1))
         if rows and not shown and c.get("msg"):
             self.text(layer, (x, y + s(10)), c["msg"], self.font("r", 9.5), FAINT)
             y += s(18)
         h = y + pad - s(3)
-        out = (layer.crop((0, 0, w, h)), h, head_h)
+        out = (layer.crop((0, 0, w, h)), h, head_h, hits)
         if len(self._layers) > 240:
             self._layers.clear()
         self._layers[key] = out
@@ -721,12 +771,13 @@ class ScoutPainter:
             img.alpha_composite(icon, (int(tx), int(y + (h - icon.height) / 2)))
             tx += icon.width + s(5)
         self.text(img, (tx, y + h / 2), body, font, color, "lm")
+        return w
 
     def card(self, c, w, level=MAX_LEVEL, height=None):
         """A finished card picture (RGBA) — background, splash, accent, ring."""
-        layer, nat_h, head_h = self._card_layer(c, w, level)
+        layer, nat_h, head_h, _hits = self._card_layer(c, w, level)
         h = max(nat_h, height or 0)
-        key = (repr(c), w, level, h)
+        key = (repr(c), w, level, h, self.s)
         hit = self._cards.get(key)
         if hit is not None:
             return hit
@@ -855,8 +906,10 @@ class ScoutPainter:
                 def draw(page, y, a=a, e=e, lane=lane, h=h):
                     if a:
                         page.alpha_composite(self.card(a, cw, level, h), (0, y))
+                        self._place_hits(a, cw, level, 0, y)
                     if e:
                         page.alpha_composite(self.card(e, cw, level, h), (cw + gut, y))
+                        self._place_hits(e, cw, level, cw + gut, y)
                     if lane:
                         I = s(26 if h >= s(90) else 20)
                         cx = cw + gut // 2
@@ -871,8 +924,9 @@ class ScoutPainter:
         elif mode == "list":
             for c in m.get("cards") or []:
                 h = self._card_layer(c, W, level)[1]
-                out.append((h, gap, lambda page, y, c=c: page.alpha_composite(
-                    self.card(c, W, level), (0, y))))
+                out.append((h, gap, lambda page, y, c=c: (
+                    page.alpha_composite(self.card(c, W, level), (0, y)),
+                    self._place_hits(c, W, level, 0, y))))
         else:
             pic(self._text_block(W, m.get("empty") or "Nobody to scout yet.", MUTED, 10.5), s(10))
             strip = Image.new("RGBA", (W, s(40)), (0, 0, 0, 0))
@@ -880,6 +934,11 @@ class ScoutPainter:
                 strip.alpha_composite(self.lane_icon(lane, s(24), FAINT), (i * s(36), s(8)))
             pic(strip, 0)
         return out
+
+    def _place_hits(self, c, w, level, ox, oy):
+        for x0, y0, x1, y1, title, why in self._card_layer(c, w, level)[3]:
+            self.hits.append((int(x0 + ox), int(y0 + oy), int(x1 + ox), int(y1 + oy),
+                              title, why))
 
     @staticmethod
     def _height(blocks):
@@ -901,14 +960,44 @@ class ScoutPainter:
                 lv -= 1
         return lv
 
+    def choose_zoom(self, m, W, H, base):
+        """Set the zoom and detail level for a W×H page. A small window keeps
+        the display's own scale and shows the most detail that fits. A big one
+        zooms in as far as it can while at least ZOOM_FLOOR_LEVEL (or what fit
+        unzoomed, if less) still fits and cards stay full width."""
+        self.set_scale(base)
+        lb = self.fit_level(m, W, H)
+        self._level = lb
+        min_w = ZOOM_MIN_WIDTH.get(m.get("mode"))
+        if H <= 0 or not min_w:
+            return
+        floor_lv = min(ZOOM_FLOOR_LEVEL, lb)
+        zmax = min(ZOOM_MAX * base, W / min_w)
+        h_floor = self._height(self._blocks(m, W, floor_lv))
+        z = min(zmax, base * H / max(1, h_floor))
+        z = int(z / ZOOM_STEP) * ZOOM_STEP               # steps, so repaints reuse layouts
+        while z > base + 1e-6:
+            self.set_scale(z)
+            if self._height(self._blocks(m, W, floor_lv)) <= H:
+                self._level = floor_lv
+                self._level = self.fit_level(m, W, H)    # more detail, if it fits too
+                return
+            z = round(z - ZOOM_STEP, 2)
+        self.set_scale(base)
+        self._level = lb
+
     def page(self, m):
-        """The whole Scouting page as one RGB picture, at the richest detail
-        level that fits the window (m['height']; 0 = no limit)."""
-        self.set_scale(m.get("scale", 1.0))
-        s = self.px
-        W = max(s(320), int(m.get("width") or 640))
+        """The whole Scouting page as one RGB picture, at the zoom and detail
+        level that fill the window (m['height']; 0 = no limit). Afterwards
+        `self.hits` holds [(x0, y0, x1, y1, title, why)] for every tag pill,
+        and `self.s` the zoom used."""
+        base = max(0.75, min(3.0, float(m.get("scale") or 1.0)))
+        self.set_scale(base)
+        W = max(self.px(320), int(m.get("width") or 640))
         H = int(m.get("height") or 0)
-        self._level = self.fit_level(m, W, H)
+        self.choose_zoom(m, W, H, base)
+        s = self.px
+        self.hits = []
         blocks = self._blocks(m, W, self._level)
         page = Image.new("RGBA", (W, max(self._height(blocks), H, s(40))), rgba(BG))
         y = 0

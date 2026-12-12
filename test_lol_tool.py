@@ -1532,10 +1532,16 @@ class TestClientHistoryScouting(unittest.TestCase):
              "spells": [4, 11]}
         c = lol_tool._scout_card_model(p, data, [("🤝 Duo with Bob (4 games)", "m")], dd,
                                        lane="TOP")
-        text = {k: [t for t, _tile in v] for k, v in c["groups"].items()}
+        text = {k: [t for t, _tile, _why in v] for k, v in c["groups"].items()}
         self.assertEqual(text["weak"][0].split(" (")[0], "🎁 Gives first blood")
         self.assertIn("🔥 Ranked hot streak", text["strong"])
         self.assertTrue(any(t.startswith("📊 5W 0L") for t in text["strong"]))
+        # every tag carries why the player got it (shown on hover)
+        for k, v in c["groups"].items():
+            for t, _tile, why in v:
+                if not t.startswith("🤝"):          # this test's own duo tag has none
+                    self.assertTrue(why, t)
+
         self.assertEqual(text["info"][-1], "🤝 Duo with Bob (4 games)")
         self.assertEqual(c["form"], [True] * 5)               # the squares, not a tile
         self.assertNotIn("LAST 5", [lab for lab, _v, _m in c["stats"]])
@@ -1552,6 +1558,64 @@ class TestClientHistoryScouting(unittest.TestCase):
         # not fetched yet / a bot
         self.assertEqual(lol_tool._scout_card_model(p, None)["state"], "fetching")
         self.assertEqual(lol_tool._scout_card_model(dict(p, bot=True), None)["state"], "bot")
+
+    def test_tags_follow_the_role_or_champion_they_play(self):
+        """2026-12-11: strengths / weaknesses from the games on the role or
+        champion they're playing this game."""
+        base = self._digests(1)[0]
+
+        def g(role, cid, d10, win=True):
+            d = dict(base, role=role, champ_id=cid, win=win)
+            d["deaths10"] = d10
+            return d
+        # a mid main who dies early in mid, safe as support (6 mid, 4 support)
+        ds = [g("MIDDLE", 1, 3) for _ in range(6)] + [g("UTILITY", 2 + i % 2, 0) for i in range(4)]
+        games, tile, basis, why = lol_tool._scout_basis(ds, 0, "", "UTILITY")
+        self.assertEqual((len(games), tile, basis), (4, "4 as Support", "as support"))
+        self.assertIn("4 games as support out of the last 10", why)
+        # enough games on the champion → the champion wins over the lane
+        games, tile, basis, _w = lol_tool._scout_basis(ds, 1, "Ahri", "MIDDLE")
+        self.assertEqual((len(games), tile, basis), (6, "6 on Ahri", "on Ahri"))
+        # too few in the lane / all games already → all games, no label
+        self.assertEqual(lol_tool._scout_basis(ds, 0, "", "TOP")[1:3], ("", ""))
+        all_mid = lol_tool._scout_basis(ds[:6], 0, "", "MIDDLE")
+        self.assertEqual(all_mid[1], "6 as Mid")
+        self.assertIn("their last 6 games, all as mid", all_mid[3])
+        # the card: as support they aren't "Dies early"; in mid they are
+        p = {"name": "A", "tag": "1", "ally": False, "cid": 3, "champ": "Lulu", "spells": []}
+        data = {"prof": {}, "games": [], "ok": True, "deep": ds}
+        sup = lol_tool._scout_card_model(p, data, source="in game", lane="UTILITY")
+        mid = lol_tool._scout_card_model(dict(p, cid=4, champ="Zed"), data,
+                                         source="in game", lane="MIDDLE")
+        weak = lambda c: [t for t, _tile, _w in c["groups"]["weak"]]
+        self.assertFalse(any(t.startswith("🪦") for t in weak(sup)))
+        self.assertTrue(any(t.startswith("🪦") for t in weak(mid)))
+        self.assertEqual(sup["basis"][0], "4 as Support")
+        why = next(w for t, _tile, w in mid["groups"]["weak"] if t.startswith("🪦"))
+        self.assertIn("6 games as mid", why)
+        # a lobby has no picks: all games, no basis
+        lob = lol_tool._scout_card_model(p, data, source="lobby", lane="UTILITY")
+        self.assertNotIn("basis", lob)
+        # in a lane they almost never play → an Off-role weak spot
+        ds2 = [g("MIDDLE", 1, 0) for _ in range(9)] + [g("TOP", 5, 0)]
+        top = lol_tool._scout_card_model(p, dict(data, deep=ds2), source="in game", lane="TOP")
+        off = [(t, w) for t, _tile, w in top["groups"]["weak"] if t.startswith("🔀")]
+        self.assertEqual(off[0][0], "🔀 Off-role (1 of 10 games as top)")
+        self.assertIn("they mostly play mid", off[0][1])
+        # and the painter shows which games, with a hover reason
+        from scout_paint import ScoutPainter
+        sp = ScoutPainter(None)
+        sp.page({"width": 1400, "mode": "list", "cards": [sup], "bans": None, "hint": None})
+        self.assertTrue(any(h[4] == "Based on 4 as Support" for h in sp.hits))
+
+    def test_duo_tags_say_why(self):
+        roster = [{"name": "A", "tag": "1"}, {"name": "B", "tag": "2"}]
+        g = [{"gid": i} for i in range(1, 5)]
+        out = lol_tool.App._scout_duo_tags(roster, {("A", "1"): {"games": g},
+                                                    ("B", "2"): {"games": g}})
+        tag = out[("A", "1")][0][0]
+        self.assertEqual(tag, "🤝 Duo with B (4 games)")
+        self.assertIn("4 of the same recent games", tag.why)
 
     def test_scoutable_filters(self):
         ok = {"mapId": 11, "queueId": 420, "gameDuration": 1500}
@@ -1747,6 +1811,122 @@ class TestPaintedScouting(unittest.TestCase):
         # no height known yet → full detail
         self.assertEqual(sp.fit_level({"width": 900, "mode": "teams", "rows": rows}, 900, 0),
                          MAX_LEVEL)
+
+    def _rows(self, groups=None):
+        many = groups or {
+            "weak": [["🎁 Gives first blood (4 of 10)", None, "In their last 10 games: gave up first blood 4 times."],
+                     ["🪦 Dies early", None, "1.9 deaths before 10 minutes."]],
+            "strong": [["🛡 Hard to kill", None, "3.1 deaths per game."]],
+            "info": [["🤝 Duo with Bob (4 games)", None, "Bob was in 4 of the same games."],
+                     ["🌙 Night owl", None, "6 of their last 10 games started late."]]}
+        return [(self._card(f"A{i}", True, l, groups=many),
+                 self._card(f"E{i}", False, l, groups=many), l)
+                for i, l in enumerate(lol_tool.SCOUT_LANES)]
+
+    def test_full_screen_zooms_the_text(self):
+        """2026-12-11: full screen spread ~10 px text over empty cards. A big
+        window now zooms the page; a small one keeps the display's scale."""
+        from scout_paint import ScoutPainter, ZOOM_FLOOR_LEVEL, ZOOM_MAX
+        sp = ScoutPainter(None)
+        rows = self._rows()
+        small = {"width": 708, "height": 543, "mode": "teams", "rows": rows}
+        self.assertEqual(sp.page(small).size, (708, 543))
+        self.assertEqual(sp.s, 1.0)
+        big = {"width": 2300, "height": 1250, "mode": "teams", "rows": rows}
+        img = sp.page(big)
+        self.assertEqual(img.size, (2300, 1250))        # still fits, no scrolling
+        self.assertGreaterEqual(sp.s, 1.4)
+        self.assertLessEqual(sp.s, ZOOM_MAX)
+        self.assertGreaterEqual(sp._level, ZOOM_FLOOR_LEVEL)
+        # the zoom stops where cards would turn compact (too narrow)
+        wide_short = {"width": 1400, "height": 1400, "mode": "teams", "rows": rows}
+        sp.page(wide_short)
+        self.assertLessEqual(sp.s, 1400 / (2 * 600 + 52) + 1e-6)
+        # on a high-DPI display the zoom is on top of the display scale
+        sp.page(dict(small, scale=1.5, width=1062, height=815))
+        self.assertGreaterEqual(sp.s, 1.5)
+
+    def test_tag_pills_carry_their_reason(self):
+        from scout_paint import ScoutPainter
+        sp = ScoutPainter(None)
+        img = sp.page({"width": 2300, "height": 1250, "mode": "teams", "rows": self._rows()})
+        titles = {h[4]: h[5] for h in sp.hits}
+        self.assertEqual(titles.get("Gives first blood (4 of 10)"),
+                         "In their last 10 games: gave up first blood 4 times.")
+        for x0, y0, x1, y1, _t, _w in sp.hits:
+            self.assertTrue(0 <= x0 < x1 <= img.width and 0 <= y0 < y1 <= img.height)
+        # enemy cards' pills are on the right half
+        self.assertTrue(any(h[0] > img.width / 2 for h in sp.hits))
+        self.assertTrue(any(h[2] < img.width / 2 for h in sp.hits))
+        # a '+N' pill lists the tags it hides, with their reasons
+        lots = {"weak": [], "strong": [],
+                "info": [[f"🌙 A long note number {i}", None, f"reason {i}"] for i in range(12)]}
+        tight = sp.page({"width": 900, "height": 700, "mode": "teams", "rows": self._rows(lots)})
+        more = [h for h in sp.hits if h[4].endswith(" more")]
+        self.assertTrue(more)
+        self.assertIn(":", more[0][5])
+        self.assertTrue(tight.size)
+        # old two-item and plain-string tags still paint
+        sp.page({"width": 900, "mode": "teams", "rows": self._rows(
+            {"weak": ["🎁 Gives first blood"], "strong": [["🛡 Hard to kill", None]], "info": []})})
+
+    def test_hovering_a_tag_shows_why(self):
+        class Canvas:                                  # just enough of tk.Canvas
+            def __init__(self):
+                self.items, self.n = {}, 0
+            def _add(self, kind, box, tags, **kw):
+                self.n += 1
+                self.items[self.n] = dict(kind=kind, box=list(box), tags=tags, **kw)
+                return self.n
+            def create_text(self, x, y, anchor, text, width, tags, **kw):
+                w = min(width, 7 * len(text))
+                lines = -(-7 * len(text) // width)
+                return self._add("text", (x, y, x + w, y + 16 * lines), tags, text=text)
+            def create_rectangle(self, x0, y0, x1, y1, tags, **kw):
+                return self._add("rect", (x0, y0, x1, y1), tags)
+            def bbox(self, i):
+                return tuple(self.items[i]["box"])
+            def move(self, tag, dx, dy):
+                for it in self.items.values():
+                    if it["tags"] == tag:
+                        it["box"] = [it["box"][0] + dx, it["box"][1] + dy,
+                                     it["box"][2] + dx, it["box"][3] + dy]
+            def tag_lower(self, *_a):
+                pass
+            def delete(self, tag):
+                self.items = {k: v for k, v in self.items.items() if v["tags"] != tag}
+            def find(self):
+                return sorted(self.items)
+            canvasx = canvasy = staticmethod(lambda v: v)
+            winfo_width = staticmethod(lambda: 800)
+            winfo_height = staticmethod(lambda: 400)
+        cv = Canvas()
+        h = types.SimpleNamespace(_scout_canvas=cv, _scout_hits=[], _scout_zoom=1.5,
+                                  _scout_tip_for=None, _scout_mouse=None)
+        for n in ("_scout_hover", "_scout_tip_hide", "_scout_leave"):
+            setattr(h, n, types.MethodType(getattr(lol_tool.App, n), h))
+        why = "In their last 10 games: 2.0 deaths before 10 minutes per game."
+        h._scout_hits = [(100, 350, 220, 372, "Dies early (2.0 deaths <10m, usual 1.2)", why)]
+        h._scout_hover(50, 50)                        # not on a tag
+        self.assertEqual(cv.find(), [])
+        h._scout_hover(150, 360)
+        items = cv.find()
+        self.assertEqual(len(items), 3)               # box, title, reason
+        self.assertIn(why, [cv.items[i].get("text") for i in items])
+        box = next(cv.items[i]["box"] for i in items if cv.items[i]["kind"] == "rect")
+        self.assertLessEqual(box[3], 350)             # no room below → above the pill
+        self.assertTrue(0 <= box[0] and box[2] <= 800 and box[1] >= 0)
+        for i in items:                               # the text sits inside the box
+            x0, y0, x1, y1 = cv.items[i]["box"]
+            self.assertTrue(box[0] <= x0 and x1 <= box[2] and box[1] <= y0 and y1 <= box[3])
+        h._scout_hover(151, 361)                      # same tag: kept, not redrawn
+        self.assertEqual(cv.find(), items)
+        h._scout_hits[0] = (100, 50, 220, 72) + h._scout_hits[0][4:]
+        h._scout_hover(150, 60)                       # room below → under the pill
+        box = next(v["box"] for v in cv.items.values() if v["kind"] == "rect")
+        self.assertGreaterEqual(box[1], 72)
+        h._scout_leave()
+        self.assertEqual(cv.find(), [])
 
     # ── the loading-screen hold ──
     def test_page_freezes_when_the_loading_screen_ends(self):

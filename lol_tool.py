@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.26.1"
+APP_VERSION = "1.27.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -1268,15 +1268,31 @@ def _scout_form_stats(digests, compact=False):
     return out
 
 
-def _scout_deep_tags(digests, champ_id=0):
+class _ScoutTag(str):
+    """A Scouting tag's text that also carries why the player got it (shown
+    when the tag is hovered)."""
+    why = ""
+
+
+def _why(text, why):
+    t = _ScoutTag(text)
+    t.why = why
+    return t
+
+
+def _scout_deep_tags(digests, champ_id=0, basis="", champ_digests=None):
     """Tags from the client's match history digests: [(text, color)], early
     game first. Each one compares the player with what's normal for the
     roles they played (_SCOUT_BASE), so only real outliers show; rates need
-    ≥ 4 games. Text is 'Trait (number)' — compact cards drop the bracket."""
+    ≥ 4 games. Text is 'Trait (number)' — compact cards drop the bracket.
+    `basis` names which games these are ('as support', 'on Lux') for the
+    reasons; `champ_digests` (default: the same games) feed the record on
+    this champion."""
     ds = [d for d in (digests or []) if d]
     n = len(ds)
     if n < 4:
         return []
+    on = f" {basis}" if basis else ""
     tags = []
     cnt = lambda f: sum(1 for d in ds if f(d))
     mean = lambda f, pool=None: (sum(f(d) for d in (pool or ds)) / max(1, len(pool or ds)))
@@ -1288,114 +1304,120 @@ def _scout_deep_tags(digests, champ_id=0):
     # ── early game ──
     fbv = cnt(lambda d: d["fb_victim"])
     if fbv >= 3 and fbv / n >= max(0.25, 2.5 * exp("fbv")):
-        tags.append((f"🎁 Gives first blood ({fbv} of {n})", RED))
+        tags.append((_why(f"🎁 Gives first blood ({fbv} of {n})", f"In their last {n} games{on}: they gave up first blood {fbv} times. Normal for their role is about {exp('fbv') * n:.1f}. Shown at 3+ games and 2.5x the usual rate."), RED))
     fbk = cnt(lambda d: d["fb_kill"])
     if fbk >= 3 and fbk / n >= 0.3:
-        tags.append((f"🗡 Hunts first blood ({fbk} of {n})", GOLD))
+        tags.append((_why(f"🗡 Hunts first blood ({fbk} of {n})", f"In their last {n} games{on}: they got first blood {fbk} times. Shown at 3+ games and 30% of games."), GOLD))
     d10 = mean(lambda d: d["deaths10"])
     if d10 >= exp("d10") + 0.5:
-        tags.append((f"🪦 Dies early ({d10:.1f} deaths <10m, usual {exp('d10'):.1f})", RED))
+        tags.append((_why(f"🪦 Dies early ({d10:.1f} deaths <10m, usual {exp('d10'):.1f})", f"In their last {n} games{on}: {d10:.1f} deaths before 10 minutes per game; {exp('d10'):.1f} is normal for their role. Shown at 0.5 above normal."), RED))
     elif n >= 6 and d10 <= 0.4:
-        tags.append((f"🧘 Safe early game ({d10:.1f} deaths <10m)", TEAL))
+        tags.append((_why(f"🧘 Safe early game ({d10:.1f} deaths <10m)", f"In their last {n} games{on}: only {d10:.1f} deaths before 10 minutes per game. Shown at 0.4 or fewer over 6+ games."), TEAL))
     sd = mean(lambda d: d["solo_deaths15"])
     if sd >= max(1.0, exp("sd15") + 0.6):
-        tags.append((f"🥩 Gets solo-killed ({sd:.1f}/game <15m)", RED))
+        tags.append((_why(f"🥩 Gets solo-killed ({sd:.1f}/game <15m)", f"In their last {n} games{on}: killed by a single enemy, with no help, {sd:.1f} times per game before 15 minutes; {exp('sd15'):.1f} is normal for their role."), RED))
     sk = mean(lambda d: d["solo_kills15"])
     if sk >= max(1.0, exp("sk15") + 0.6):
-        tags.append((f"🥊 Lane bully ({sk:.1f} solo kills/game <15m)", GOLD))
+        tags.append((_why(f"🥊 Lane bully ({sk:.1f} solo kills/game <15m)", f"In their last {n} games{on}: killed an enemy alone, with no assists, {sk:.1f} times per game before 15 minutes; {exp('sk15'):.1f} is normal for their role."), GOLD))
     gk = mean(lambda d: d["ganked15"])
     if not jungle and gk >= exp("gk15") + 0.5:
-        tags.append((f"🧲 Gank magnet ({gk:.1f} gank deaths/game <15m)", RED))
+        tags.append((_why(f"🧲 Gank magnet ({gk:.1f} gank deaths/game <15m)", f"In their last {n} games{on}: killed by two or more enemies (three or more in bot lane) {gk:.1f} times per game before 15 minutes; {exp('gk15'):.1f} is normal for their role."), RED))
     lane = [d for d in ds if d.get("csd10") is not None]
     if len(lane) >= 3 and not support:
         c = mean(lambda d: d["csd10"], lane)
         if c >= 10:
-            tags.append((f"📈 Wins lane ({round(c):+d} CS @10)", GREEN))
+            tags.append((_why(f"📈 Wins lane ({round(c):+d} CS @10)", f"Over {len(lane)} games{on}: {c:+.0f} CS against their lane opponent at 10 minutes on average. Shown at +10 or more."), GREEN))
         elif c <= -10:
-            tags.append((f"🐢 Loses lane ({round(c):+d} CS @10)", RED))
+            tags.append((_why(f"🐢 Loses lane ({round(c):+d} CS @10)", f"Over {len(lane)} games{on}: {c:+.0f} CS against their lane opponent at 10 minutes on average. Shown at -10 or less."), RED))
     lane = [d for d in ds if d.get("gd15") is not None]
     if len(lane) >= 3:
         g, cut = mean(lambda d: d["gd15"], lane), (400 if support else 700)
         if g >= cut:
-            tags.append((f"💰 Ahead at 15 ({_scout_k(g)} gold vs lane)", GREEN))
+            tags.append((_why(f"💰 Ahead at 15 ({_scout_k(g)} gold vs lane)", f"Over {len(lane)} games{on}: {g:+,.0f} gold against their lane opponent at 15 minutes on average. Shown at +{cut:,}."), GREEN))
         elif g <= -cut:
-            tags.append((f"💸 Behind at 15 ({_scout_k(g)} gold vs lane)", RED))
+            tags.append((_why(f"💸 Behind at 15 ({_scout_k(g)} gold vs lane)", f"Over {len(lane)} games{on}: {g:+,.0f} gold against their lane opponent at 15 minutes on average. Shown at -{cut:,}."), RED))
     inv = mean(lambda d: d["inv14"])
     if inv >= exp("inv14") + 1.5:
-        tags.append((f"⚡ Early skirmisher ({inv:.1f} kills in <14m)", GOLD))
+        tags.append((_why(f"⚡ Early skirmisher ({inv:.1f} kills in <14m)", f"In their last {n} games{on}: in on {inv:.1f} kills (kill or assist) before 14 minutes per game; {exp('inv14'):.1f} is normal for their role."), GOLD))
     elif inv <= min(1.5, exp("inv14") - 1.5):
-        tags.append((f"🐑 Passive early ({inv:.1f} kills in <14m)", MUTED))
+        tags.append((_why(f"🐑 Passive early ({inv:.1f} kills in <14m)", f"In their last {n} games{on}: in on only {inv:.1f} kills (kill or assist) before 14 minutes per game; {exp('inv14'):.1f} is normal for their role."), MUTED))
     roam = mean(lambda d: d["roam14"])
     if not jungle and roam >= exp("roam14") + 0.6:
-        tags.append((f"🛼 Roams ({roam:.1f} kills in other lanes <14m)", GOLD))
+        tags.append((_why(f"🛼 Roams ({roam:.1f} kills in other lanes <14m)", f"In their last {n} games{on}: in on {roam:.1f} kills per game in other lanes before 14 minutes; {exp('roam14'):.1f} is normal for their role."), GOLD))
     if jungle:
         firsts = [d["first_gank"] for d in ds
                   if d.get("role") == "JUNGLE" and d.get("first_gank")]
         if len(firsts) >= 4:
             top = max(set(firsts), key=firsts.count)
             if firsts.count(top) / len(firsts) >= 0.6:
-                tags.append((f"🗺 Ganks {_LANE_WORD.get(top, top)} first"
-                             f" ({firsts.count(top)} of {len(firsts)})", GOLD))
+                tags.append((_why(f"🗺 Ganks {_LANE_WORD.get(top, top)} first"
+                                  f" ({firsts.count(top)} of {len(firsts)})",
+                                  f"In {len(firsts)} jungle games, their first gank before 10 "
+                                  f"minutes went {_LANE_WORD.get(top, top)} {firsts.count(top)} "
+                                  f"times."), GOLD))
 
     # ── how their games go ──
     wins = [d for d in ds if d["win"]]
     losses = [d for d in ds if not d["win"]]
     throws = cnt(lambda d: not d["win"] and (d.get("team_gd15") or 0) >= 2500)
     if throws >= 2 and throws / max(1, len(losses)) >= 0.3:
-        tags.append((f"🤡 Throws leads (lost {throws} up 2.5k+ at 15)", RED))
+        tags.append((_why(f"🤡 Throws leads (lost {throws} up 2.5k+ at 15)", f"In their last {n} games{on}: lost {throws} of their {len(losses)} losses while their team was 2,500+ gold ahead at 15 minutes."), RED))
     comebacks = cnt(lambda d: d["win"] and (d.get("team_gd15") or 0) <= -2500)
     if comebacks >= 2 and comebacks / max(1, len(wins)) >= 0.3:
-        tags.append((f"🧗 Comes back (won {comebacks} down 2.5k+ at 15)", GREEN))
+        tags.append((_why(f"🧗 Comes back (won {comebacks} down 2.5k+ at 15)", f"In their last {n} games{on}: won {comebacks} of their {len(wins)} wins from 2,500+ gold behind at 15 minutes."), GREEN))
     early_ff = cnt(lambda d: not d["win"] and d["dur"] < 1260)
     if early_ff >= 3 and early_ff / max(1, len(losses)) >= 0.4:
-        tags.append((f"🏳 Surrenders fast ({early_ff} of {len(losses)} losses <21m)", MUTED))
+        tags.append((_why(f"🏳 Surrenders fast ({early_ff} of {len(losses)} losses <21m)", f"In their last {n} games{on}: {early_ff} of their {len(losses)} losses ended before 21 minutes (an early surrender)."), MUTED))
     deaths = mean(lambda d: d["d"])
     if deaths >= exp("deaths") + 2:
-        tags.append((f"⚰️ Grey-screen enjoyer ({deaths:.1f} deaths/game)", RED))
+        tags.append((_why(f"⚰️ Grey-screen enjoyer ({deaths:.1f} deaths/game)", f"In their last {n} games{on}: {deaths:.1f} deaths per game; {exp('deaths'):.1f} is normal for their role. Shown at 2 above normal."), RED))
     elif deaths <= exp("deaths") - 2:
-        tags.append((f"🛡 Hard to kill ({deaths:.1f} deaths/game)", TEAL))
+        tags.append((_why(f"🛡 Hard to kill ({deaths:.1f} deaths/game)", f"In their last {n} games{on}: {deaths:.1f} deaths per game; {exp('deaths'):.1f} is normal for their role. Shown at 2 below normal."), TEAL))
     execs = sum(d["executed"] for d in ds)
     if execs >= 3:
-        tags.append((f"🏰 Dives towers ({execs} tower/minion deaths)", RED))
+        tags.append((_why(f"🏰 Dives towers ({execs} tower/minion deaths)", f"In their last {n} games{on}: died to towers or minions {execs} times in all."), RED))
     kp = mean(lambda d: (d["k"] + d["a"]) / max(1, d["team_kills"]))
     if kp >= exp("kp") + 0.10:
-        tags.append((f"🧩 Always in fights ({kp:.0%} KP)", TEAL))
+        tags.append((_why(f"🧩 Always in fights ({kp:.0%} KP)", f"In their last {n} games{on}: in on {kp:.0%} of their team's kills; {exp('kp'):.0%} is normal for their role."), TEAL))
     elif kp <= exp("kp") - 0.10:
-        tags.append((f"🍿 Spectator ({kp:.0%} KP)", RED))
+        tags.append((_why(f"🍿 Spectator ({kp:.0%} KP)", f"In their last {n} games{on}: in on only {kp:.0%} of their team's kills; {exp('kp'):.0%} is normal for their role."), RED))
     share = mean(lambda d: d["dmg"] / max(1, d["team_dmg"]))
     if share >= exp("dmg") + 0.06:
-        tags.append((f"💥 Main carry ({share:.0%} of team dmg)", GOLD))
+        tags.append((_why(f"💥 Main carry ({share:.0%} of team dmg)", f"In their last {n} games{on}: dealt {share:.0%} of their team's damage to champions; {exp('dmg'):.0%} is normal for their role."), GOLD))
     elif not support and share <= exp("dmg") - 0.06:
-        tags.append((f"🕊 Pacifist ({share:.0%} of team dmg)", RED))
+        tags.append((_why(f"🕊 Pacifist ({share:.0%} of team dmg)", f"In their last {n} games{on}: dealt only {share:.0%} of their team's damage to champions; {exp('dmg'):.0%} is normal for their role."), RED))
     tank = mean(lambda d: d["taken"] / max(1, d["team_taken"]))
     if tank >= exp("taken") + 0.05:
-        tags.append((f"🧱 Frontline ({tank:.0%} of dmg taken)", TEAL))
+        tags.append((_why(f"🧱 Frontline ({tank:.0%} of dmg taken)", f"In their last {n} games{on}: took {tank:.0%} of the damage their team took; {exp('taken'):.0%} is normal for their role."), TEAL))
     vpm = mean(lambda d: d["vision"] / max(1.0, d["dur"] / 60))
     if vpm >= exp("vpm") * 1.35:
-        tags.append((f"🔭 Vision control ({vpm:.1f}/min, usual {exp('vpm'):.1f})", GREEN))
+        tags.append((_why(f"🔭 Vision control ({vpm:.1f}/min, usual {exp('vpm'):.1f})", f"In their last {n} games{on}: vision score {vpm:.1f} per minute; {exp('vpm'):.1f} is normal for their role."), GREEN))
     elif vpm <= exp("vpm") * 0.65:
-        tags.append((f"🦇 Plays blind ({vpm:.1f} vision/min)", RED))
+        tags.append((_why(f"🦇 Plays blind ({vpm:.1f} vision/min)", f"In their last {n} games{on}: vision score {vpm:.1f} per minute; {exp('vpm'):.1f} is normal for their role."), RED))
     wk = mean(lambda d: d["wards_killed"])
     if n >= 6 and wk < 0.4 and exp("wk") >= 1:
-        tags.append(("🚧 Never clears wards", RED))
+        tags.append((_why("🚧 Never clears wards", f"In their last {n} games{on}: cleared {wk:.1f} enemy wards per game, where about {exp('wk'):.0f} is normal for their role."), RED))
     elif wk >= exp("wk") + 3:
-        tags.append((f"🧹 Ward janitor ({wk:.0f} cleared/game)", GREEN))
+        tags.append((_why(f"🧹 Ward janitor ({wk:.0f} cleared/game)", f"In their last {n} games{on}: cleared {wk:.1f} enemy wards per game; {exp('wk'):.1f} is normal for their role."), GREEN))
     tur = mean(lambda d: d["turret_dmg"])
     if tur >= exp("tur") + 3500:
-        tags.append((f"🏗 Split pusher ({tur / 1000:.1f}k tower dmg/game)", GOLD))
+        tags.append((_why(f"🏗 Split pusher ({tur / 1000:.1f}k tower dmg/game)", f"In their last {n} games{on}: {tur:,.0f} damage to towers per game; {exp('tur'):,.0f} is normal for their role."), GOLD))
     cc = mean(lambda d: d["cc"])
     if cc >= exp("cc") + 15:
-        tags.append((f"⛓ CC machine ({cc:.0f}s/game)", TEAL))
+        tags.append((_why(f"⛓ CC machine ({cc:.0f}s/game)", f"In their last {n} games{on}: {cc:.0f} seconds of crowd control on enemies per game; {exp('cc'):.0f} is normal for their role."), TEAL))
     spree = max(d["spree"] for d in ds)
     if spree >= 12:
-        tags.append((f"👑 Snowballs ({spree}-kill spree)", GOLD))
+        tags.append((_why(f"👑 Snowballs ({spree}-kill spree)", f"In their last {n} games{on}: their longest killing spree was {spree} kills. Shown at 12+."), GOLD))
     if champ_id:
-        on = [d for d in ds if d.get("champ_id") == champ_id]
-        if len(on) >= 3:
-            w = sum(1 for d in on if d["win"])
-            tags.append((f"📊 {w}W {len(on) - w}L on this champ (last {n})",
-                         GREEN if w / len(on) >= 0.6 else
-                         (RED if w / len(on) <= 0.4 else MUTED)))
+        every = [d for d in (champ_digests if champ_digests is not None else ds) if d]
+        mine = [d for d in every if d.get("champ_id") == champ_id]
+        if len(mine) >= 3:
+            w = sum(1 for d in mine if d["win"])
+            tags.append((_why(f"📊 {w}W {len(mine) - w}L on this champ (last {len(every)})",
+                              f"In their last {len(every)} games: {w} wins and "
+                              f"{len(mine) - w} losses on the champion they have now."),
+                         GREEN if w / len(mine) >= 0.6 else
+                         (RED if w / len(mine) <= 0.4 else MUTED)))
     return tags
 
 
@@ -1407,6 +1429,7 @@ _SCOUT_TAG_KIND = {
     "🎁": "weak", "🪦": "weak", "🥩": "weak", "🧲": "weak", "🐢": "weak",
     "💸": "weak", "🤡": "weak", "🏳": "weak", "⚰️": "weak", "🏰": "weak",
     "🍿": "weak", "🕊": "weak", "🦇": "weak", "🚧": "weak",
+    "🔀": "weak",
     "🗡": "strong", "🧘": "strong", "🥊": "strong", "📈": "strong",
     "💰": "strong", "⚡": "strong", "🛼": "strong", "🧗": "strong",
     "🛡": "strong", "🧩": "strong", "💥": "strong", "🔭": "strong",
@@ -1644,6 +1667,54 @@ def _scout_rank_model(prof):
     return {"tier": "", "label": "Unranked", "lp": "", "sub": lv, "sub_short": lv}
 
 
+_SCOUT_LANE_NAME = {"TOP": "Top", "JUNGLE": "Jungle", "MIDDLE": "Mid",
+                    "BOTTOM": "Bot", "UTILITY": "Support"}
+SCOUT_BASIS_MIN = 4          # games on the champion / in the lane to judge by them
+
+
+def _scout_basis(ds, champ_id=0, champ_name="", lane=None):
+    """The games that describe how they'll play this game: those on the
+    champion they have (≥ SCOUT_BASIS_MIN), else those in the lane they're in,
+    else all of them. (games, short label for the tile, 'as support' / 'on Lux'
+    for the reasons, a sentence for the hover box; '' labels = all games)."""
+    ds = [d for d in (ds or []) if d]
+    champ = [d for d in ds if champ_id and int(d.get("champ_id") or 0) == int(champ_id)]
+    name = champ_name or "this champion"
+    if len(champ) >= SCOUT_BASIS_MIN:
+        some = (f"their {len(champ)} games on {name} out of the last {len(ds)}"
+                if len(champ) < len(ds) else f"their last {len(ds)} games, all on {name}")
+        return (champ, f"{len(champ)} on {name}", f"on {name}",
+                f"Their numbers and tags here come from {some}, so they show how "
+                f"they play it.")
+    word = _SCOUT_LANE_NAME.get(lane)
+    in_lane = [d for d in ds if lane and d.get("role") == lane]
+    if word and len(in_lane) >= SCOUT_BASIS_MIN:
+        return (in_lane, f"{len(in_lane)} as {word}", f"as {word.lower()}",
+                f"Their numbers and tags here come from "
+                + (f"their {len(in_lane)} games as {word.lower()} out of the last {len(ds)}"
+                   if len(in_lane) < len(ds) else
+                   f"their last {len(ds)} games, all as {word.lower()}")
+                + f", compared with what is normal for {word.lower()}.")
+    return ds, "", "", ""
+
+
+def _scout_off_role(ds, lane):
+    """An 'Off-role' weak-spot tag when they're in a lane they rarely play."""
+    ds = [d for d in (ds or []) if d]
+    word = _SCOUT_LANE_NAME.get(lane)
+    if not word or len(ds) < 6:
+        return None
+    mine = sum(1 for d in ds if d.get("role") == lane)
+    if mine / len(ds) > 0.2:
+        return None
+    usual = _scout_main_role(ds)
+    usual_w = _SCOUT_LANE_NAME.get(usual, "").lower()
+    return (_why(f"🔀 Off-role ({mine} of {len(ds)} games as {word.lower()})",
+                 f"Only {mine} of their last {len(ds)} games "
+                 f"{'was' if mine == 1 else 'were'} as {word.lower()}"
+                 + (f"; they mostly play {usual_w}." if usual_w else ".")), RED)
+
+
 def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
                       me=False, source="", lane=None):
     """Everything one Scouting card could show, as plain data for scout_paint,
@@ -1676,11 +1747,28 @@ def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
              form=[bool(d.get("win")) for d in
                    sorted(ds, key=lambda d: d.get("when") or 0, reverse=True)],
              loading_deep=deep is None)
+    # judged on the games on this champion / in this lane when there are
+    # enough (champ select and in game only: a lobby has no picks yet)
+    basis_ds, basis_tile, basis, basis_why = ds, "", "", ""
+    if source in ("champ select", "in game"):
+        cname = p.get("champ") or ""
+        if not cname and pick and ddragon is not None:
+            try:
+                cname = ddragon.name(pick) or ""
+            except Exception:
+                cname = ""
+        basis_ds, basis_tile, basis, basis_why = _scout_basis(ds, pick, cname, lane)
     # every tile; the painter shows as many as the card's size allows
-    stats = [s for s in _scout_form_stats(ds)
+    stats = [s for s in _scout_form_stats(basis_ds)
              if not s[0].startswith("LAST ")]          # the form squares say it
     c["stats"] = stats
-    tags = _scout_deep_tags(ds, pick)
+    if basis_tile and stats:
+        c["basis"] = [basis_tile, basis_why]
+    tags = _scout_deep_tags(basis_ds, pick, basis, champ_digests=ds)
+    if source in ("champ select", "in game") and len(ds) >= 4:
+        off = _scout_off_role(ds, lane)
+        if off:
+            tags.insert(0, off)
     if prof or data.get("games"):
         tags += App._scout_tags(prof, data.get("games"), p.get("champ"),
                                 deep=len(ds) >= 4)
@@ -1691,7 +1779,8 @@ def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
     tiles = {lab for lab, _v, _m in stats}
     tile_of = {g: lab for lab, gs in _SCOUT_TILE_TAGS.items() if lab in tiles for g in gs}
     groups = _scout_group_tags(tags)
-    c["groups"] = {k: [[t, tile_of.get(t.split(" ", 1)[0])] for t, _c in v]
+    c["groups"] = {k: [[str(t), tile_of.get(t.split(" ", 1)[0]), getattr(t, "why", "")]
+                       for t, _c in v]
                    for k, v in groups.items()}
     if not data.get("ok") and deep is not None and not ds:
         c["state"], c["msg"] = "failed", "Lookup failed (op.gg and client history)."
@@ -6245,8 +6334,13 @@ class App(tk.Tk):
         self._scout_img_item = canvas.create_image(0, 0, anchor="nw")
         canvas.bind("<Configure>", lambda e: self._scout_reflow(e.width, e.height))
         canvas.bind_all("<MouseWheel>", lambda e: (
-            canvas.yview_scroll(int(-e.delta / 120), "units")
-            if self._active_page == "Scouting" else None))
+            self._scout_leave(), canvas.yview_scroll(int(-e.delta / 120), "units"))
+            if self._active_page == "Scouting" else None)
+        # hovering a tag shows why the player got it
+        self._scout_hits, self._scout_zoom = [], 1.0
+        self._scout_tip_for = self._scout_mouse = None
+        canvas.bind("<Motion>", lambda e: self._scout_hover(e.x, e.y))
+        canvas.bind("<Leave>", self._scout_leave)
         self._scout_canvas = canvas
         self._render_scouting(force=True)
 
@@ -6906,24 +7000,24 @@ class App(tk.Tk):
         wins, losses = int(prof.get("wins") or 0), int(prof.get("losses") or 0)
         total = wins + losses
         if prof.get("hot_streak"):
-            tags.append(("🔥 Ranked hot streak", GREEN))
+            tags.append((_why("🔥 Ranked hot streak", "Riot marks them as on a ranked hot streak (several wins in a row)."), GREEN))
         if prof.get("inactive"):
-            tags.append(("💤 Rank decay — been away", MUTED))
+            tags.append((_why("💤 Rank decay — been away", "Riot marks their rank as decaying: they haven't played ranked in a while."), MUTED))
         if prof.get("veteran"):
-            tags.append(("🎖 Veteran at this rank", TEAL))
+            tags.append((_why("🎖 Veteran at this rank", "Riot marks them as a veteran: 100+ games at this rank."), TEAL))
         elif prof.get("fresh_blood"):
-            tags.append(("🩸 New to this rank", TEAL))
+            tags.append((_why("🩸 New to this rank", "Riot marks them as new to this rank: they only just got here."), TEAL))
         if total >= 10:
             wr = wins / total
             if wr >= 0.60:
-                tags.append((f"😈 {wr:.0%} ranked WR — smurf energy", GOLD))
+                tags.append((_why(f"😈 {wr:.0%} ranked WR — smurf energy", f"{wins} wins, {losses} losses in ranked this season. Shown at 60%+ over 10+ games."), GOLD))
             elif wr <= 0.45:
-                tags.append((f"📉 {wr:.0%} ranked WR", RED))
+                tags.append((_why(f"📉 {wr:.0%} ranked WR", f"{wins} wins, {losses} losses in ranked this season. Shown at 45% or less over 10+ games."), RED))
         lvl = int(prof.get("level") or 0)
         if 0 < lvl < 60:
-            tags.append((f"🌱 Level {lvl} account", GOLD))
+            tags.append((_why(f"🌱 Level {lvl} account", "Account level below 60: a new or rarely played account."), GOLD))
         if not prof.get("tier") and prof.get("prev_tier"):
-            tags.append((f"🏅 Last season {str(prof['prev_tier']).title()}", TEAL))
+            tags.append((_why(f"🏅 Last season {str(prof['prev_tier']).title()}", f"Unranked this season; they finished last season in {str(prof['prev_tier']).title()}."), TEAL))
         # season-long champion habits (most_champions pool)
         pool = prof.get("pool") or []
         pg   = int(prof.get("pool_games") or 0)
@@ -6932,10 +7026,10 @@ class App(tk.Tk):
             share = top["play"] / max(1, pg)
             if share >= 0.4:
                 nm = top.get("name") or f"#{top.get('id')}"
-                tags.append((f"🎯 Season one-trick: {nm} ({top['play']} games)", GOLD))
+                tags.append((_why(f"🎯 Season one-trick: {nm} ({top['play']} games)", f"{top['play']} of their {pg} ranked games this season were on {nm} ({share:.0%})."), GOLD))
         if int(prof.get("pentas") or 0) >= 1:
             n = int(prof["pentas"])
-            tags.append((f"☠️ {n} penta{'s' if n > 1 else ''} this season", GOLD))
+            tags.append((_why(f"☠️ {n} penta{'s' if n > 1 else ''} this season", f"{n} pentakill{'s' if n > 1 else ''} in ranked this season (op.gg)."), GOLD))
 
         # ── match-history-driven (newest first) ──
         def _ts(g):
@@ -6955,8 +7049,8 @@ class App(tk.Tk):
                 else:
                     break
             if streak >= 3:
-                tags.append((f"🚀 Won last {streak}", GREEN) if res0 == "WIN"
-                            else (f"🧊 Lost last {streak} — tilted?", RED))
+                tags.append((_why(f"🚀 Won last {streak}", f"Their last {streak} games were all wins."), GREEN) if res0 == "WIN"
+                            else (_why(f"🧊 Lost last {streak} — tilted?", f"Their last {streak} games were all losses."), RED))
             # farming: cs per minute on real (timed) SR games — shown ONLY for
             # the champion this player is locked onto right now, so a support
             # main's fill games can't smear their carry pick (and vice versa).
@@ -6973,11 +7067,17 @@ class App(tk.Tk):
                                   if g.get("pos") == "SUPPORT") \
                         >= len(on_champ) / 2
                     if cspm >= 8.0:
-                        tags.append((f"🌾 {cspm:.1f} CS/min on {champ}"
-                                     " — farming machine", GOLD))
+                        tags.append((_why(f"🌾 {cspm:.1f} CS/min on {champ}"
+                                          " — farming machine",
+                                          f"{cspm:.1f} CS per minute over their last "
+                                          f"{len(on_champ)} games on {champ}. Shown at 8+."),
+                                     GOLD))
                     elif cspm <= 4.5 and not as_supp:
-                        tags.append((f"🐟 {cspm:.1f} CS/min on {champ}"
-                                     " — allergic to minions", RED))
+                        tags.append((_why(f"🐟 {cspm:.1f} CS/min on {champ}"
+                                          " — allergic to minions",
+                                          f"{cspm:.1f} CS per minute over their last "
+                                          f"{len(on_champ)} games on {champ}. Shown at 4.5 or "
+                                          f"less."), RED))
             # KDA
             k = sum(g["k"] for g in games)
             d = sum(g["d"] for g in games)
@@ -6986,9 +7086,9 @@ class App(tk.Tk):
             if deep:
                 pass                         # the KDA tile covers it
             elif kda >= 4.0:
-                tags.append((f"🧮 {kda:.1f} KDA — plays it clean", TEAL))
+                tags.append((_why(f"🧮 {kda:.1f} KDA — plays it clean", f"KDA {kda:.1f} over their last {len(games)} games ({k}/{d}/{a})."), TEAL))
             elif kda < 1.5:
-                tags.append((f"⚔️ {kda:.1f} KDA — fights everything", RED))
+                tags.append((_why(f"⚔️ {kda:.1f} KDA — fights everything", f"KDA {kda:.1f} over their last {len(games)} games ({k}/{d}/{a})."), RED))
             # champion habits
             by_champ: dict = {}
             for g in games:
@@ -6997,17 +7097,17 @@ class App(tk.Tk):
             if by_champ:
                 top, cnt = max(by_champ.items(), key=lambda kv: kv[1])
                 if len(games) >= 6 and cnt / len(games) >= 0.5:
-                    tags.append((f"🔂 One-trick: {top}", GOLD))
+                    tags.append((_why(f"🔂 One-trick: {top}", f"{cnt} of their last {len(games)} games were on {top}."), GOLD))
                 elif len(by_champ) >= 8:
-                    tags.append(("🃏 Champion roulette — plays anything", TEAL))
+                    tags.append((_why("🃏 Champion roulette — plays anything", f"{len(by_champ)} different champions in their last {len(games)} games."), TEAL))
             # play volume
             now = datetime.now(timezone.utc)
             week = sum(1 for g in games if now - _ts(g) <= timedelta(days=7))
             if week >= 15:
-                tags.append((f"🎮 {week}+ games this week", TEAL))
+                tags.append((_why(f"🎮 {week}+ games this week", f"{week} games in the last 7 days."), TEAL))
             elif now - _ts(games[0]) >= timedelta(days=14):
                 days = (now - _ts(games[0])).days
-                tags.append((f"🕸 Rusty — first game in {days} days", MUTED))
+                tags.append((_why(f"🕸 Rusty — first game in {days} days", f"Their most recent game was {days} days ago."), MUTED))
             # main position / autofill magnet
             by_pos: dict = {}
             for g in games:
@@ -7016,9 +7116,9 @@ class App(tk.Tk):
             if by_pos:
                 pos, cnt = max(by_pos.items(), key=lambda kv: kv[1])
                 if cnt / len(games) >= 0.6:
-                    tags.append((f"🧭 {pos.upper()} main", MUTED))
+                    tags.append((_why(f"🧭 {pos.upper()} main", f"{cnt} of their last {len(games)} games were {pos.lower()}."), MUTED))
                 elif len(by_pos) >= 4:
-                    tags.append(("🎭 Autofill magnet — plays every role", TEAL))
+                    tags.append((_why("🎭 Autofill magnet — plays every role", f"Played {len(by_pos)} different roles in their last {len(games)} games."), TEAL))
 
             # ── unusual patterns ──
             main_pos = max(by_pos.items(), key=lambda kv: kv[1])[0] \
@@ -7026,28 +7126,28 @@ class App(tk.Tk):
             # queue mix: draft player who actually lives in ARAM
             aram = sum(1 for g in games if "ARAM" in g.get("qtype", ""))
             if len(games) >= 8 and aram / len(games) >= 0.5:
-                tags.append((f"🎲 {aram}/{len(games)} recent games are ARAM", TEAL))
+                tags.append((_why(f"🎲 {aram}/{len(games)} recent games are ARAM", f"{aram} of their last {len(games)} games were ARAM."), TEAL))
             # vision habits (control wards)
             if len(timed) >= 5:
                 avg_pinks = sum(g.get("pinks", 0) for g in timed) / len(timed)
                 if avg_pinks < 0.4:
-                    tags.append(("🙈 Never buys control wards", RED))
+                    tags.append((_why("🙈 Never buys control wards", f"{avg_pinks:.1f} control wards bought per game over {len(timed)} games."), RED))
                 elif avg_pinks >= 2.5:
-                    tags.append((f"👁 {avg_pinks:.1f} control wards/game", GREEN))
+                    tags.append((_why(f"👁 {avg_pinks:.1f} control wards/game", f"{avg_pinks:.1f} control wards bought per game over {len(timed)} games."), GREEN))
             # damage output per minute
             if len(timed) >= 5 and main_pos != "SUPPORT" and not deep:
                 dpm = sum(g.get("dmg", 0) for g in timed) / \
                       max(1.0, sum(g["dur"] for g in timed) / 60.0)
                 if dpm >= 900:
-                    tags.append((f"💥 {dpm:,.0f} damage/min", GOLD))
+                    tags.append((_why(f"💥 {dpm:,.0f} damage/min", f"{dpm:,.0f} damage to champions per minute over {len(timed)} games."), GOLD))
                 elif dpm <= 350:
-                    tags.append(("🕊 Pacifist — damage MIA", RED))
+                    tags.append((_why("🕊 Pacifist — damage MIA", f"Only {dpm:,.0f} damage to champions per minute over {len(timed)} games."), RED))
             # a recent quadra / penta
             best_multi = max((g.get("multi", 0) for g in games), default=0)
             if best_multi >= 5:
-                tags.append(("💀 Penta in recent games", GOLD))
+                tags.append((_why("💀 Penta in recent games", f"A pentakill in one of their last {len(games)} games."), GOLD))
             elif best_multi == 4:
-                tags.append(("🔪 Quadra in recent games", TEAL))
+                tags.append((_why("🔪 Quadra in recent games", f"A quadra kill in one of their last {len(games)} games."), TEAL))
             # binge sessions: consecutive games queued back-to-back
             times = sorted((_ts(g), g.get("dur", 0)) for g in games)
             chain = best_chain = 1
@@ -7056,15 +7156,15 @@ class App(tk.Tk):
                 chain = chain + 1 if gap <= 1800 else 1
                 best_chain = max(best_chain, chain)
             if best_chain >= 5:
-                tags.append((f"🎢 {best_chain} games back-to-back — binge queuer", TEAL))
+                tags.append((_why(f"🎢 {best_chain} games back-to-back — binge queuer", f"Played {best_chain} games in a row with under 30 minutes between them."), TEAL))
             # night owl: most games start late at night (local time)
             late = sum(1 for g in games
                        if _ts(g).astimezone().hour >= 22 or
                           _ts(g).astimezone().hour < 5)
             if len(games) >= 8 and late / len(games) >= 0.5:
-                tags.append(("🌙 Night owl — queues after 10pm", MUTED))
+                tags.append((_why("🌙 Night owl — queues after 10pm", f"{late} of their last {len(games)} games started between 10pm and 5am (your time)."), MUTED))
         elif not prof.get("tier") and not deep:
-            tags.append(("👻 No public history", MUTED))
+            tags.append((_why("👻 No public history", "op.gg has no rank and no recent games for them."), MUTED))
         return tags
 
     def _scout_current_bans(self) -> list:
@@ -7199,9 +7299,9 @@ class App(tk.Tk):
                 shared = len(ids[ka] & ids[kb])
                 if shared >= 3:
                     out.setdefault(ka, []).append(
-                        (f"🤝 Duo with {kb[0]} ({shared} games)", MUTED))
+                        (_why(f"🤝 Duo with {kb[0]} ({shared} games)", f"{kb[0]} was in {shared} of the same recent games: they queue together."), MUTED))
                     out.setdefault(kb, []).append(
-                        (f"🤝 Duo with {ka[0]} ({shared} games)", MUTED))
+                        (_why(f"🤝 Duo with {ka[0]} ({shared} games)", f"{ka[0]} was in {shared} of the same recent games: they queue together."), MUTED))
         return out
 
     # ── rendering: the page is painted (scout_paint) and swapped in whole ─────
@@ -7251,16 +7351,19 @@ class App(tk.Tk):
                 painter.forget_images()
             try:
                 img = painter.page(model)
+                hits = list(painter.hits)
+                zoom = painter.s / max(0.5, float(model.get("scale") or 1.0))
             except Exception as e:
                 _dbg(f"[scout] paint: {type(e).__name__}: {e}")
                 continue
             try:
-                self.after(0, lambda s=seq, i=img: self._scout_show(s, i))
+                self.after(0, lambda s=seq, i=img, h=hits, z=zoom: self._scout_show(s, i, h, z))
             except Exception as e:                # Tk gone / not in mainloop
                 _dbg(f"[scout] hand-off: {e}")
 
-    def _scout_show(self, seq, img):
-        """Main thread: put the new picture up in place of the old one."""
+    def _scout_show(self, seq, img, hits=(), zoom=1.0):
+        """Main thread: put the new picture up in place of the old one, with
+        its tag hover spots [(x0, y0, x1, y1, title, why)] and text zoom."""
         if seq < self._scout_shown_seq or self._scout_canvas is None:
             return
         self._scout_shown_seq = seq
@@ -7274,6 +7377,68 @@ class App(tk.Tk):
         cv.itemconfigure(self._scout_img_item, image=photo)
         cv.configure(scrollregion=(0, 0, img.width, img.height))
         self._scout_photo = photo                 # Tk drops unreferenced images
+        self._scout_hits, self._scout_zoom = list(hits or ()), float(zoom or 1.0)
+        self._scout_tip_hide()
+        if self._scout_mouse is not None:         # the tag under the mouse may have moved
+            self._scout_hover(*self._scout_mouse)
+
+    # ── tag hover box: why the player got the tag ───────────────────────────
+    def _scout_hover(self, x, y):
+        """Mouse at canvas-window (x, y): show the hovered tag's reason, or
+        nothing. Drawn on the canvas itself, so no window opens or takes
+        focus (the game may be in front)."""
+        self._scout_mouse = (x, y)
+        cv = self._scout_canvas
+        if cv is None:
+            return
+        px, py = cv.canvasx(x), cv.canvasy(y)
+        hit = next((h for h in self._scout_hits
+                    if h[0] <= px < h[2] and h[1] <= py < h[3]), None)
+        if hit == self._scout_tip_for:
+            return
+        self._scout_tip_hide()
+        if hit is None or not (hit[4] or hit[5]):
+            return
+        self._scout_tip_for = hit
+        x0, y0, x1, y1, title, why = hit
+        z = max(1.0, self._scout_zoom)
+        pad, gap, wrap = round(10 * z), round(4 * z), round(430 * z)
+        size = max(9, round(10 * z))
+        t1 = cv.create_text(0, 0, anchor="nw", text=title, fill=GOLD, width=wrap,
+                            font=("Segoe UI", size, "bold"), tags="scout_tip")
+        b1 = cv.bbox(t1)
+        h_txt = b1[3] - b1[1]
+        w_txt = b1[2] - b1[0]
+        t2 = None
+        if why:
+            t2 = cv.create_text(0, h_txt + gap, anchor="nw", text=why, fill="#cdd6e0",
+                                width=wrap, font=("Segoe UI", size), tags="scout_tip")
+            b2 = cv.bbox(t2)
+            h_txt = b2[3] - b1[1]
+            w_txt = max(w_txt, b2[2] - b2[0])
+        bw, bh = w_txt + 2 * pad, h_txt + 2 * pad
+        # under the pill, or above it when that runs off the bottom; kept
+        # inside the visible part of the page
+        vx0, vy0 = cv.canvasx(0), cv.canvasy(0)
+        vx1, vy1 = vx0 + cv.winfo_width(), vy0 + cv.winfo_height()
+        bx = min(max(vx0 + 4, x0), vx1 - bw - 4)
+        by = y1 + gap
+        if by + bh > vy1 - 4:
+            by = max(vy0 + 4, y0 - gap - bh)
+        cv.move("scout_tip", bx + pad - b1[0], by + pad - b1[1])
+        box = cv.create_rectangle(bx, by, bx + bw, by + bh, fill="#08111b",
+                                  outline="#785a28", width=max(1, round(z)),
+                                  tags="scout_tip")
+        cv.tag_lower(box, t1)
+
+    def _scout_tip_hide(self, *_):
+        self._scout_tip_for = None
+        if self._scout_canvas is not None:
+            self._scout_canvas.delete("scout_tip")
+
+    def _scout_leave(self, _e=None):
+        self._scout_mouse = None
+        self._scout_tip_hide()
 
     def _scout_assets_ready(self):
         """Asset thread: pictures arrived — repaint with them."""
@@ -8393,7 +8558,7 @@ class App(tk.Tk):
                 spells_status = getattr(rs, "status_code", 0)
                 spells_in_champ_select = spells_status in (200, 204)
         except Exception as e:
-            self.after(0, lambda: self._set_combo_status(f"Apply failed: {e}", RED))
+            self.after(0, lambda e=e: self._set_combo_status(f"Apply failed: {e}", RED))
             return
 
         if runes_ok and spells_in_champ_select:
@@ -9573,7 +9738,7 @@ class App(tk.Tk):
                 self.after(0, lambda: _update_prompt(self, tag, dl_url, self.log))
             except Exception as e:
                 self.log(f"Update check error: {e}")
-                self.after(0, lambda: _mb.showwarning(
+                self.after(0, lambda e=e: _mb.showwarning(
                     "Update check failed", str(e), parent=self))
 
         threading.Thread(target=_do, daemon=True).start()
