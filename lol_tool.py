@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.27.0"
+APP_VERSION = "1.28.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -977,6 +977,7 @@ class LCU:
 # where each player stands in minutes 2-14.
 SCOUT_MH_GAMES   = 10      # recent Summoner's Rift games digested per player
 SCOUT_MH_SCAN    = 40      # how far back the match list is read to find them
+SCOUT_HIST_SCAN  = 100     # match-list games read for the champion record (the client's cap)
 SCOUT_MH_BOT_QUEUES = {830, 840, 850, 870, 880, 890}
 SMITE_SPELL_ID   = 11
 
@@ -1071,6 +1072,44 @@ def _mh_scoutable(g) -> bool:
                 and int(g.get("gameDuration") or 0) >= 600)
     except (TypeError, ValueError):
         return False
+
+
+def _mh_light(g):
+    """One match-list entry as a small record of the player's own numbers
+    (champion, result, K/D/A, CS) — for the champion record, which reads many
+    more games than are digested. None for anything but a real PvP
+    Summoner's Rift game."""
+    try:
+        if int(g.get("mapId") or 0) != 11:
+            return None
+        q = int(g.get("queueId") or 0)
+        dur = int(g.get("gameDuration") or 0)
+        if q <= 0 or q in SCOUT_MH_BOT_QUEUES or dur < 300:
+            return None
+        p = (g.get("participants") or [{}])[0] or {}
+        st = p.get("stats") or {}
+        return {"gid": str(g.get("gameId", "")), "cid": int(p.get("championId") or 0),
+                "win": bool(st.get("win")), "k": int(st.get("kills") or 0),
+                "d": int(st.get("deaths") or 0), "a": int(st.get("assists") or 0),
+                "cs": int(st.get("totalMinionsKilled") or 0)
+                      + int(st.get("neutralMinionsKilled") or 0),
+                "dur": dur, "when": int(g.get("gameCreation") or 0)}
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return None
+
+
+def _scout_mastery_map(rows):
+    """/lol-champion-mastery/v1/{puuid}/champion-mastery → {champion id:
+    {level, points, last (epoch ms)}}."""
+    out = {}
+    for r in rows or []:
+        try:
+            out[int(r["championId"])] = {"level": int(r.get("championLevel") or 0),
+                                         "points": int(r.get("championPoints") or 0),
+                                         "last": int(r.get("lastPlayTime") or 0)}
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
 
 
 def _mh_digest(game, timeline, puuid):
@@ -1715,6 +1754,429 @@ def _scout_off_role(ds, lane):
                  + (f"; they mostly play {usual_w}." if usual_w else ".")), RED)
 
 
+def _scout_ago(ms, now_ms):
+    days = (now_ms - ms) / 86_400_000
+    if days < 1:
+        return "today"
+    if days < 2:
+        return "yesterday"
+    if days < 14:
+        return f"{int(days)} days ago"
+    if days < 60:
+        return f"{int(days // 7)} weeks ago"
+    if days < 365:
+        return f"{int(days // 30)} months ago"
+    return "over a year ago"
+
+
+def _scout_wl(w, l):
+    return (f"{w} win{'' if w == 1 else 's'}, "
+            f"{l} loss{'' if l == 1 else 'es'}")
+
+
+def _scout_short_pts(n):
+    return f"{n / 1e6:.1f}M" if n >= 1_000_000 else (f"{round(n / 1000)}k" if n >= 1000 else str(n))
+
+
+def _scout_on_champ(cid, name, mastery=None, hist=None, season=None, now_ms=None):
+    """How good they are on the champion they have: a verdict and the numbers
+    behind it, each with a sentence for the hover box. `mastery` = the
+    _scout_mastery_map (None = not read yet), `hist` = _mh_light records of
+    their recent games (None = not read yet), `season` = op.gg's ranked
+    record on it this season ({play, win}) or None. None when there is
+    nothing to say yet."""
+    if not cid or (mastery is None and hist is None):
+        return None
+    name = name or "this champion"
+    now_ms = now_ms or int(time.time() * 1000)
+    m = (mastery or {}).get(int(cid))
+    pts = m["points"] if m else 0
+    hist = [h for h in (hist or []) if h]
+    mine = [h for h in hist if h.get("cid") == int(cid)]
+    rest = [h for h in hist if h.get("cid") != int(cid)]
+    n, N = len(mine), len(hist)
+    last_ms = max([m["last"] if m else 0] + [h.get("when") or 0 for h in mine])
+    of_n = f"{n} of their last {N} games" if N else ""
+    mast = (f"Mastery level {m['level']} with {pts:,} points on {name}" if m else
+            (f"No mastery on {name}" if mastery is not None else ""))
+
+    if N >= 10 and n >= 10 and n / N >= 0.5:
+        verdict, mood = "One-trick", "good"
+    elif (N and n >= 5 and n / N >= 0.2) or pts >= 300_000:
+        verdict, mood = "Main", "good"
+    elif pts >= 100_000 or n >= 8:
+        verdict, mood = "Experienced", "good"
+    elif pts >= 25_000 or n >= 3:
+        verdict, mood = "Some games", None
+    elif mastery is not None and not m and n == 0:
+        verdict, mood = "First time", "bad"
+    else:
+        verdict, mood = "New to it", "bad"
+    parts = [p for p in (mast, (f"{of_n} were on it" if N else "")) if p]
+    why = "; ".join(parts) + "." if parts else ""
+    if verdict == "First time":
+        why += " This looks like their first time playing it."
+    out = {"title": f"ON {name.upper()}", "name": name,
+           "verdict": [verdict, mood, why], "items": []}
+    items = out["items"]
+
+    def wr(hs):
+        return sum(1 for h in hs if h.get("win")) / len(hs) if hs else 0.0
+
+    def kda(hs):
+        return sum(h.get("k", 0) + h.get("a", 0) for h in hs) / max(1, sum(h.get("d", 0) for h in hs))
+
+    if m:
+        items.append(["Mastery", f"{m['level']} · {_scout_short_pts(pts)}", None,
+                      mast + (f"; last played {_scout_ago(m['last'], now_ms)}." if m.get("last") else ".")])
+    if N:
+        items.append(["Games", f"{n} of {N}", None,
+                      f"{of_n} (Summoner's Rift) were on {name}."])
+    if n >= 3:
+        w, rw = wr(mine), wr(rest)
+        wins = sum(1 for h in mine if h.get("win"))
+        good = n >= 5 and w >= 0.55 and (not rest or w >= rw + 0.05)
+        bad = n >= 5 and w <= 0.45 and (not rest or w <= rw - 0.05)
+        items.append(["WR", f"{w:.0%}", "good" if good else ("bad" if bad else None),
+                      f"{_scout_wl(wins, n - wins)} on {name} in their last {N} games"
+                      + (f"; {rw:.0%} on their other champions." if rest else ".")])
+        k, rk = kda(mine), kda(rest)
+        good = n >= 5 and rest and k >= rk * 1.25
+        bad = n >= 5 and rest and k <= rk * 0.75
+        items.append(["KDA", f"{k:.1f}", "good" if good else ("bad" if bad else None),
+                      f"KDA {k:.1f} on {name} over {n} games"
+                      + (f"; {rk:.1f} on their other champions." if rest else ".")])
+    if season and int(season.get("play") or 0) > 0:
+        sp, sw = int(season["play"]), int(season.get("win") or 0)
+        swr = sw / sp
+        items.append(["Ranked", f"{sp}g {swr:.0%}",
+                      ("good" if swr >= 0.55 else ("bad" if swr < 0.45 else None)) if sp >= 5 else None,
+                      f"This season in ranked (op.gg): {_scout_wl(sw, sp - sw)} on {name}."])
+    if last_ms and (now_ms - last_ms) > 30 * 86_400_000 and verdict not in ("First time",):
+        items.append(["Last", _scout_ago(last_ms, now_ms), "bad",
+                      f"They last played {name} {_scout_ago(last_ms, now_ms)}: they may be rusty on it."])
+    return out
+
+
+# ── Pick suggestions (champ select) ──────────────────────────────────────────
+# 2026-12-12: "During pick/ban phase, I want suggestions in the scouting tab for
+# what I should pick based on what our team has and what the enemy team has."
+# Everything is in win-rate points so the parts add up and each one can be
+# shown on its own: how strong the champion is in your role this patch, how it
+# does against the enemy in your lane, your own record on it, how it pairs with
+# your allies' picks, and what your team's damage / frontline is missing.
+# Data: op.gg (lane meta, matchup tables, ally synergies, damage types) and
+# your own games from the client. Pure functions; the App fetches the data.
+DRAFT_POSITIONS = ("top", "jungle", "mid", "adc", "support")
+DRAFT_POS_LABEL = {"top": "Top", "jungle": "Jungle", "mid": "Mid", "adc": "Bot",
+                   "support": "Support"}
+_DRAFT_LANE_POS = {"TOP": "top", "JUNGLE": "jungle", "MIDDLE": "mid",
+                   "BOTTOM": "adc", "UTILITY": "support"}
+DRAFT_MAX_CANDIDATES = 8      # champions scored per champ select
+DRAFT_SHOW = 4                # suggestions on the page
+DRAFT_ROLE_MIN = 0.10         # a champion counts for a role at ≥10 % of its games there
+
+
+def _draft_pos(p) -> str:
+    """LCU assignedPosition / scouting lane / op.gg name → op.gg position."""
+    p = str(p or "").strip()
+    if p.lower() in DRAFT_POSITIONS:
+        return p.lower()
+    return OPGG_POSITION.get(p.lower()) or _DRAFT_LANE_POS.get(p.upper(), "")
+
+
+def _draft_parse_meta(rec, ddragon=None):
+    """lol_list_lane_meta_champions (parsed record) → {pos: {cid: {rr, wr,
+    tier, play}}}: what share of each champion's games are in that role, and
+    its win rate there this patch."""
+    out = {p: {} for p in DRAFT_POSITIONS}
+    pos = (((rec or {}).get("data") or {}).get("positions")) or {}
+    for p in DRAFT_POSITIONS:
+        for row in pos.get(p) or []:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("champion") or ""
+            try:
+                cid = int((ddragon.find_id_fuzzy(name) if ddragon else 0) or 0)
+            except Exception:
+                cid = 0
+            if not cid:
+                continue
+            out[p][cid] = {"rr": float(row.get("role_rate") or 0),
+                           "wr": float(row.get("win_rate") or 0.5),
+                           "tier": int(row.get("tier") or 0),
+                           "play": int(row.get("play") or 0)}
+    return out
+
+
+def _draft_parse_guide(j, pos=""):
+    """lol_get_lane_matchup_guide (JSON) → {"wr": win rate in `pos`, "vs":
+    {opponent id: (games, wins)}, "games", "wins", "adv", "tip"}.
+    `vs` is op.gg's small high-rank matchup table (opponents with ~30+
+    games). games / wins are THIS matchup's own sample, read from the build
+    data (every game of it picks summoner spells) — 10-20× bigger, and there
+    for matchups the table skips (2026-12-12: Gangplank vs Renekton, 714
+    games, not in the table). A mirror match has no sample (0 games). `adv` =
+    op.gg's lane-advantage call (a champion name or "EVEN"), `tip` = its
+    advice for playing against the opponent."""
+    d = (j or {}).get("data") or {}
+    wr = None
+    want = {"mid": "MID", "adc": "ADC", "support": "SUPPORT"}.get(pos, str(pos).upper())
+    rows = ((d.get("summary") or {}).get("positions")) or []
+    rows = sorted(rows, key=lambda r: str((r or {}).get("name") or "").upper() != want)
+    for row in rows:
+        st = (row or {}).get("stats") or {}
+        if st.get("win_rate") is not None:
+            wr = float(st["win_rate"])
+            break
+    if wr is None:
+        wr = float((((d.get("summary") or {}).get("average_stats")) or {}).get("win_rate") or 0.5)
+    vs = {}
+    for c in d.get("counters") or []:
+        try:
+            vs[int(c["champion_id"])] = (int(c.get("play") or 0), int(c.get("win") or 0))
+        except (TypeError, ValueError, KeyError):
+            continue
+    sp = [x for x in d.get("summoner_spells") or [] if isinstance(x, dict)]
+    return {"wr": wr, "vs": vs,
+            "games": sum(int(x.get("play") or 0) for x in sp),
+            "wins": sum(int(x.get("win") or 0) for x in sp),
+            "adv": str(d.get("lane_advantage_champion") or ""),
+            "tip": str(d.get("opponent_champion_tip") or "")}
+
+
+def _draft_opponent(state, meta, name_of=None):
+    """The enemy in your lane: their assigned lane if the client shows it,
+    else the likeliest from role rates. {cid, name, sure, rr} or None."""
+    name_of = name_of or (lambda c: f"Champion {c}")
+    pos = state.get("pos") or ""
+    enemies = [e for e in state.get("enemies") or [] if int(e.get("cid") or 0)]
+    lanes = _draft_guess_lanes([e["cid"] for e in enemies], meta,
+                               {e["cid"]: e.get("pos") for e in enemies if e.get("pos")})
+    for e in enemies:
+        if lanes.get(e["cid"]) == pos:
+            rr = ((meta or {}).get(pos) or {}).get(e["cid"], {}).get("rr", 0.0)
+            return {"cid": e["cid"], "name": name_of(e["cid"]),
+                    "sure": bool(e.get("pos")) or rr >= 0.5, "rr": rr}
+    return None
+
+
+def _draft_guess_lanes(cids, meta, fixed=None):
+    """{cid: pos} — the most likely lane for each champion on one team, from
+    how often each champion plays each role (meta rr). `fixed` = {cid: pos}
+    already known (assignedPosition); those lanes are taken. Tries every
+    assignment (5! at most)."""
+    import itertools
+    import math
+    fixed = {int(c): p for c, p in (fixed or {}).items() if p in DRAFT_POSITIONS}
+    out = dict(fixed)
+    free = [p for p in DRAFT_POSITIONS if p not in fixed.values()]
+    rest = [int(c) for c in cids if int(c) and int(c) not in fixed][:len(free)]
+    if not rest:
+        return out
+    rr = lambda c, p: max(0.003, ((meta or {}).get(p) or {}).get(c, {}).get("rr", 0.0))
+    best, best_s = None, -1e9
+    for perm in itertools.permutations(free, len(rest)):
+        sc = sum(math.log(rr(c, p)) for c, p in zip(rest, perm))
+        if sc > best_s:
+            best, best_s = perm, sc
+    out.update(zip(rest, best))
+    return out
+
+
+def _draft_my_record(cid, mine):
+    """(games, wins, mastery points) on a champion from your own scouting
+    entry (last ~100 games + mastery)."""
+    mine = mine or {}
+    hist = [h for h in (mine.get("hist") or []) if int(h.get("cid") or 0) == int(cid)]
+    m = (mine.get("mastery") or {}).get(int(cid)) or {}
+    return len(hist), sum(1 for h in hist if h.get("win")), int(m.get("points") or 0)
+
+
+def _draft_candidates(pos, picks=(), mine=None, meta=None, pickable=None,
+                      taken=(), hover=0, limit=DRAFT_MAX_CANDIDATES):
+    """The champions worth scoring for you in `pos`, best guesses first: your
+    current hover, your Pick Priority list for the role, then the champions
+    you actually play that are played in this role (≥10 % of their games),
+    then — only if that leaves fewer than four — the role's strongest
+    champions this patch. Banned, taken and unowned champions are left out
+    (`pickable` None = not known, keep all)."""
+    taken = {int(c) for c in taken or ()}
+    role = (meta or {}).get(pos) or {}
+    ok = lambda c: (c and c not in taken
+                    and (pickable is None or c in pickable))
+    out = []
+
+    def add(c):
+        c = int(c or 0)
+        if ok(c) and c not in out:
+            out.append(c)
+    add(hover)
+    for c in picks or ():
+        add(c)
+    mine = mine or {}
+    played = {}
+    for h in mine.get("hist") or []:
+        c = int(h.get("cid") or 0)
+        played[c] = played.get(c, 0) + 1
+    for c, m in (mine.get("mastery") or {}).items():
+        played.setdefault(int(c), 0)
+    in_role = [c for c in played
+               if role.get(c, {}).get("rr", 0) >= DRAFT_ROLE_MIN]
+    pts = lambda c: int(((mine.get("mastery") or {}).get(c) or {}).get("points") or 0)
+    in_role.sort(key=lambda c: (-played[c], -pts(c)))
+    for c in in_role:
+        if played[c] >= 2 or pts(c) >= 20_000:
+            add(c)
+    if len(out) < 4:
+        strong = sorted((c for c, v in role.items() if v.get("rr", 0) >= 0.3),
+                        key=lambda c: (role[c].get("tier") or 9, -role[c].get("wr", 0)))
+        for c in strong:
+            if len(out) >= 4:
+                break
+            add(c)
+    return out[:limit]
+
+
+def _draft_comp(allies, dmg, tags_of):
+    """(AD count, AP count, has frontline) for the allies already picked."""
+    ad = ap = 0
+    front = False
+    for a in allies:
+        t = dmg.get(a["cid"])
+        ad += t == "AD"
+        ap += t == "AP"
+        front = front or "Tank" in (tags_of(a["cid"]) or [])
+    return ad, ap, front
+
+
+def _draft_suggest(state, data, mine=None, name_of=None, tags_of=None, n=DRAFT_SHOW):
+    """Score the candidate picks. `state` (from the champ-select session):
+        pos, hover, picks (Pick Priority ids), allies [{cid, pos}], enemies
+        [{cid, pos}], taken, pickable, cands (ids to score).
+    `data` (fetched): meta (see _draft_parse_meta), champ {(cid, pos):
+        _draft_parse_guide()}, match {(cid, opponent cid, pos): the same, for
+        that matchup}, dmg {cid: "AD"|"AP"|"BOTH"}, syn {(ally cid,
+        ally pos, your pos): {candidate cid: (games, win rate)}}.
+    Returns {pos, opp: {cid, name, sure, rr} | None, items: [{cid, name,
+    score, parts: [[label, delta, why]], hover}], pending: n not loaded yet}."""
+    name_of = name_of or (lambda c: f"Champion {c}")
+    tags_of = tags_of or (lambda c: [])
+    pos = state.get("pos") or ""
+    meta = data.get("meta") or {}
+    champ = data.get("champ") or {}
+    dmg = data.get("dmg") or {}
+    syn = data.get("syn") or {}
+    role = meta.get(pos) or {}
+
+    opp = _draft_opponent(state, meta, name_of)
+    match = data.get("match") or {}
+    allies = [a for a in state.get("allies") or [] if int(a.get("cid") or 0)]
+    ally_lanes = _draft_guess_lanes([a["cid"] for a in allies], meta,
+                                    {a["cid"]: a.get("pos") for a in allies if a.get("pos")})
+    ad, ap, front = _draft_comp(allies, dmg, tags_of)
+
+    items, pending, loading = [], 0, 0
+    for cid in state.get("cands") or []:
+        cd = champ.get((cid, pos))
+        if cd is None:
+            pending += 1
+            continue
+        nm = name_of(cid)
+        parts = []
+        # 1 · strength in this role this patch
+        rwr = float(cd.get("wr") or role.get(cid, {}).get("wr") or 0.5)
+        parts.append(["Patch", (rwr - 0.5) * 100,
+                      f"{nm} wins {rwr:.1%} of games as {DRAFT_POS_LABEL.get(pos, pos)} this patch (op.gg)."])
+        # 2 · the lane matchup
+        tip = ""
+        if opp:
+            mu = match.get((cid, opp["cid"], pos))
+            who = opp["name"] + ("" if opp["sure"] else f" (probably {DRAFT_POS_LABEL.get(pos, pos)})")
+            g, w = (mu or {}).get("games", 0), (mu or {}).get("wins", 0)
+            if g < 30:
+                g, w = (cd.get("vs") or {}).get(opp["cid"], (0, 0))
+            if mu is None and not g:
+                loading += 1
+                parts.append(["Lane", 0.0, f"Loading {nm} against {who}…"])
+            elif g:
+                k = 40
+                wr = (w + k * rwr) / (g + k)
+                adv = (mu or {}).get("adv") or ""
+                call = ("" if not adv else " op.gg calls the lane even." if adv.upper() == "EVEN"
+                        else f" op.gg says {adv} has the upper hand in lane.")
+                parts.append(["Lane", (wr - rwr) * 100,
+                              f"{nm} wins {w / g:.0%} against {who} over {g:,} games, "
+                              f"{rwr:.0%} against everyone (op.gg).{call}"])
+                tip = (mu or {}).get("tip") or ""
+            else:
+                parts.append(["Lane", 0.0, f"Not enough games of {nm} against {who} to judge."])
+        # 3 · you on it
+        gm, wn, pts = _draft_my_record(cid, mine)
+        n_eff = max(gm, 20 if pts >= 200_000 else 12 if pts >= 100_000
+                    else 6 if pts >= 50_000 else 3 if pts >= 20_000 else 0)
+        exp = (-5.0 if n_eff == 0 else -3.0 if n_eff < 3 else -1.0 if n_eff < 8
+               else 0.0 if n_eff < 20 else 1.5)
+        form = 0.0
+        if gm >= 3:
+            # your win rate on it, pulled toward 50 % — a few games say little
+            form = max(-4.0, min(4.0, ((wn + 5) / (gm + 10) - 0.5) * 40))
+        bits = []
+        if gm:
+            bits.append(f"{_scout_wl(wn, gm - wn)} in your last games")
+        if pts:
+            bits.append(f"mastery {_scout_short_pts(pts)}")
+        why = (f"You on {nm}: " + ", ".join(bits) + "." if bits
+               else f"You haven't played {nm} recently.")
+        parts.append(["You", exp + form, why])
+        # 4 · with your allies
+        sy, sy_why = 0.0, []
+        for a in allies:
+            ap_pos = ally_lanes.get(a["cid"]) or a.get("pos") or ""
+            row = (syn.get((a["cid"], ap_pos, pos)) or {}).get(cid)
+            if row and row[0] >= 30:
+                d = max(-3.0, min(3.0, (row[1] - rwr) * 50))
+                sy += d
+                sy_why.append(f"with {name_of(a['cid'])} {row[1]:.0%} over {row[0]:,} games")
+        if sy_why:
+            parts.append(["Allies", max(-4.0, min(4.0, sy)),
+                          f"{nm} " + "; ".join(sy_why) + " (op.gg)."])
+        # 5 · what the team is missing
+        t = dmg.get(cid)
+        team, team_why = 0.0, []
+        if len(allies) >= 2 and t in ("AD", "AP"):
+            other = "AP" if t == "AD" else "AD"
+            same_n, other_n = (ad, ap) if t == "AD" else (ap, ad)
+            kind = {"AD": "physical", "AP": "magic"}
+            if other_n >= 2 and same_n == 0:
+                team += 2.5
+                team_why.append(f"your team is all {kind[other]} damage so far; {nm} adds {kind[t]}")
+            elif same_n >= 3 and other_n == 0:
+                team -= 2.5
+                resist = "armor" if t == "AD" else "magic resist"
+                team_why.append(f"your team is already all {kind[t]} damage; one more "
+                                f"lets the enemy just build {resist}")
+            elif same_n >= 2 and other_n == 0:
+                team -= 1.0
+                team_why.append(f"your team leans {kind[t]} damage already")
+        if len(allies) >= 2 and not front and "Tank" in (tags_of(cid) or []):
+            team += 1.5
+            team_why.append(f"no tank on your team yet; {nm} can be the frontline")
+        if team_why:
+            s_ = "; ".join(team_why)
+            parts.append(["Team", team, s_[:1].upper() + s_[1:] + "."])
+        score = sum(p[1] for p in parts)
+        items.append({"cid": cid, "name": nm, "score": round(score, 2),
+                      "parts": [[l, round(d, 2), w] for l, d, w in parts],
+                      "hover": cid == int(state.get("hover") or 0), "tip": tip})
+    items.sort(key=lambda e: -e["score"])
+    shown = items[:n]
+    hov = next((e for e in items if e["hover"]), None)
+    if hov and hov not in shown and shown:
+        shown[-1] = hov               # always show how your hover rates
+    return {"pos": pos, "opp": opp, "items": shown, "pending": pending, "loading": loading}
+
+
 def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
                       me=False, source="", lane=None):
     """Everything one Scouting card could show, as plain data for scout_paint,
@@ -1750,14 +2212,30 @@ def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
     # judged on the games on this champion / in this lane when there are
     # enough (champ select and in game only: a lobby has no picks yet)
     basis_ds, basis_tile, basis, basis_why = ds, "", "", ""
+    cname = p.get("champ") or ""
+    if not cname and cid and ddragon is not None:
+        try:
+            cname = ddragon.name(cid) or ""
+        except Exception:
+            cname = ""
     if source in ("champ select", "in game"):
-        cname = p.get("champ") or ""
-        if not cname and pick and ddragon is not None:
-            try:
-                cname = ddragon.name(pick) or ""
-            except Exception:
-                cname = ""
         basis_ds, basis_tile, basis, basis_why = _scout_basis(ds, pick, cname, lane)
+    # how good they are on the champion they have (or their main, in a lobby)
+    hist = data.get("hist")
+    if hist is None and deep is not None:
+        hist = [{"cid": d.get("champ_id"), "win": d.get("win"), "k": d.get("k", 0),
+                 "d": d.get("d", 0), "a": d.get("a", 0), "when": d.get("when") or 0}
+                for d in ds]
+    season = None
+    if cid:
+        norm = lambda s_: _re.sub(r"[^a-z0-9]", "", str(s_ or "").lower())
+        for e in prof.get("pool_all") or prof.get("pool") or []:
+            if int(e.get("id") or 0) == cid or (cname and norm(e.get("name")) == norm(cname)):
+                season = e
+                break
+    line = _scout_on_champ(cid, cname, data.get("mastery"), hist, season)
+    if line:
+        c["champ_line"] = line
     # every tile; the painter shows as many as the card's size allows
     stats = [s for s in _scout_form_stats(basis_ds)
              if not s[0].startswith("LAST ")]          # the form squares say it
@@ -1778,6 +2256,8 @@ def _scout_card_model(p, data, duo_tags=(), ddragon=None, *,
     # keeps it on small cards that have no tiles. Trait tags never repeat one.
     tiles = {lab for lab, _v, _m in stats}
     tile_of = {g: lab for lab, gs in _SCOUT_TILE_TAGS.items() if lab in tiles for g in gs}
+    if c.get("champ_line"):
+        tags = [tc for tc in tags if not str(tc[0]).startswith("📊")]
     groups = _scout_group_tags(tags)
     c["groups"] = {k: [[str(t), tile_of.get(t.split(" ", 1)[0]), getattr(t, "why", "")]
                        for t, _c in v]
@@ -5601,6 +6081,11 @@ class App(tk.Tk):
         self._scout_assets_gen = 0
         self._scout_assets    = _ScoutAssets(self.ddragon, self._scout_assets_ready)
         self._scout_banned:   list = []    # champ names already banned/locked this champ select
+        self._draft_state = None             # your champ-select draft (pick suggestions)
+        self._draft_data = {"meta": {}, "champ": {}, "match": {}, "dmg": {}, "syn": {}}
+        self._draft_meta_at = 0.0
+        self._draft_busy = False
+        self._draft_again = False
         # client match history: gameId → digest inputs, kept for the whole run
         # (finished games never change, and Ranked 5s meets the same players)
         self._scout_mh_games: dict = {}    # gameId → (game, timeline)
@@ -6422,6 +6907,27 @@ class App(tk.Tk):
              f"{f' ({late} still loading, hidden)' if late else ''}")
         self.after(0, lambda: self._render_scouting(force=True))
 
+    @staticmethod
+    def _scout_entry_done(e):
+        return bool(e) and e.get("deep") is not None and "hist" in e and "mastery" in e
+
+    def _scout_fill_snapshot(self):
+        """While the page is held for the game, a lookup that was still
+        running when the loading screen ended updates its card once more
+        data lands (2026-12-12: Briar's stayed 'looking them up' 32 minutes
+        in). Cards that were already complete are left as they are. True
+        when the held page changed."""
+        snap = self._scout_snapshot
+        if snap is None:
+            return False
+        changed = False
+        for k, v in self._scout_copy_cache().items():
+            old = snap.get(k)
+            if not self._scout_entry_done(old) and v != old:
+                snap[k] = v
+                changed = True
+        return changed
+
     def _scout_unfreeze(self):
         self._scout_frozen = False
         self._scout_snapshot = None
@@ -6502,6 +7008,18 @@ class App(tk.Tk):
                             if not p.get("bot"):
                                 self._scout_kick_fetch(p["name"], p["tag"])
                         self.after(0, self._render_scouting)
+                # what you could pick, against what's on both teams
+                draft = None
+                if phase == "ChampSelect" and self._scout_map in (0, 11):
+                    try:
+                        draft = self._draft_read()
+                    except Exception as e:
+                        _dbg(f"[draft] read: {e}")
+                if draft != self._draft_state:
+                    self._draft_state = draft
+                    if draft and not draft.get("locked"):
+                        self._draft_kick()
+                    self.after(0, self._render_scouting)
             except Exception as e:
                 _dbg(f"[scout] watcher: {e}")
             time.sleep(3.0)
@@ -6783,7 +7301,7 @@ class App(tk.Tk):
             # client — early deaths, lane diffs, throws (runs even when
             # op.gg failed)
             try:
-                entry["deep"] = self._scout_deep_fetch(name, tag)
+                entry["deep"] = self._scout_deep_fetch(name, tag, entry)
             except Exception as e:
                 entry["deep"] = []
                 _dbg(f"[scout] client history {name}#{tag}: {e}")
@@ -6801,10 +7319,12 @@ class App(tk.Tk):
             r = lcu.get(ep, timeout=timeout, params=params)
         return r.json() if r.status_code == 200 else None
 
-    def _scout_deep_fetch(self, name, tag):
+    def _scout_deep_fetch(self, name, tag, entry=None):
         """Digests of this player's last SCOUT_MH_GAMES Summoner's Rift games,
         read from the League client (see _mh_digest). [] when the client is
-        closed or the player can't be found."""
+        closed or the player can't be found. With the cache `entry`, also
+        fills its champion mastery and the light records of up to
+        SCOUT_HIST_SCAN recent games ("mastery", "hist")."""
         if self._lcu is None:
             return []
         who = self._scout_mh_get("/lol-summoner/v1/alias/lookup", 10,
@@ -6812,11 +7332,35 @@ class App(tk.Tk):
         puuid = (who or {}).get("puuid")
         if not puuid:
             return []
-        lst = self._scout_mh_get(
-            f"/lol-match-history/v1/products/lol/{puuid}/matches"
-            f"?begIndex=0&endIndex={SCOUT_MH_SCAN - 1}", 30) or {}
-        games = [g for g in (lst.get("games") or {}).get("games") or []
-                 if _mh_scoutable(g)][:SCOUT_MH_GAMES]
+        if entry is not None:
+            try:
+                ms = self._scout_mh_get(
+                    f"/lol-champion-mastery/v1/{puuid}/champion-mastery", 10)
+                if isinstance(ms, list):
+                    entry["mastery"] = _scout_mastery_map(ms)
+                    self.after(0, self._render_scouting)
+            except Exception as e:
+                _dbg(f"[scout] mastery {name}#{tag}: {e}")
+        # The client keeps ONE match list per player, whatever range is asked
+        # for: read 100 games first (the champion record), since asking for 40
+        # first would pin it at 40. 100 sometimes fails (HTTP 500) where 40
+        # works, so fall back to 40 (2026-12-12).
+        raw = []
+        for n in (SCOUT_HIST_SCAN, SCOUT_MH_SCAN):
+            try:
+                lst = self._scout_mh_get(
+                    f"/lol-match-history/v1/products/lol/{puuid}/matches"
+                    f"?begIndex=0&endIndex={n - 1}", 45) or {}
+            except Exception as e:
+                _dbg(f"[scout] match list {name}#{tag} ({n}): {e}")
+                lst = {}
+            raw = (lst.get("games") or {}).get("games") or []
+            if raw:
+                break
+        if entry is not None:
+            entry["hist"] = [h for h in map(_mh_light, raw) if h]
+            self.after(0, self._render_scouting)
+        games = [g for g in raw if _mh_scoutable(g)][:SCOUT_MH_GAMES]
         out = []
         for g in games:
             gid = g.get("gameId")
@@ -6914,6 +7458,7 @@ class App(tk.Tk):
                 pool.sort(key=lambda c: -c["play"])
                 if pool:
                     out["pool"] = pool[:6]
+                    out["pool_all"] = pool
                     out["pool_games"] = sum(c["play"] for c in pool)
                 if pentas:
                     out["pentas"] = pentas
@@ -7312,7 +7857,7 @@ class App(tk.Tk):
         is held for a running game only `force` (resize, Refresh) repaints."""
         if self._scout_canvas is None:
             return
-        if self._scout_frozen and not force:
+        if self._scout_frozen and not force and not self._scout_fill_snapshot():
             return
         if self._scout_render_job:
             return
@@ -7546,6 +8091,8 @@ class App(tk.Tk):
             m.update(mode="list", cards=[card(p) for p in sorted(roster, key=order)])
         if source in ("lobby", "champ select"):
             m["bans"], m["hint"] = self._scout_bans_model(roster, enemies, cache)
+        if source == "champ select" and self._scout_map in (0, 11):
+            m["picks"] = self._draft_model()
         return m
 
     def _scout_bans_model(self, roster, enemies, cache):
@@ -7577,6 +8124,232 @@ class App(tk.Tk):
         empty = ("Nothing to ban yet — waiting on enemy data." if pending
                  else "No enemy champion data to score.")
         return {"items": items, "note": note, "empty": empty}, None
+
+    # ── pick suggestions (champ select) ───────────────────────────────────────
+    @staticmethod
+    def _draft_state_from_session(sess, role_cfg=None, pickable=None):
+        """The draft as plain data (see _draft_suggest), or None when you're
+        not in this session. Ally hovers count as their picks; enemy picks
+        show once locked. `locked` = your own pick is done."""
+        if not isinstance(sess, dict):
+            return None
+        me = sess.get("localPlayerCellId")
+        mine = [p for p in sess.get("myTeam") or [] if p.get("cellId") == me]
+        if me is None or not mine:
+            return None
+        my = mine[0]
+        cid_of = lambda p: int(p.get("championId") or p.get("championPickIntent") or 0)
+        acts = [a for g in sess.get("actions") or [] for a in g or []]
+        locked = any(a.get("type") == "pick" and a.get("actorCellId") == me
+                     and a.get("completed") for a in acts)
+        pos = _draft_pos(my.get("assignedPosition"))
+        hover = cid_of(my)
+        taken = set()
+        for k in ("myTeamBans", "theirTeamBans"):
+            taken.update(int(c) for c in (sess.get("bans") or {}).get(k) or [] if int(c or 0))
+        for a in acts:
+            if a.get("completed") and a.get("actorCellId") != me and int(a.get("championId") or 0):
+                taken.add(int(a["championId"]))
+        for p in sess.get("theirTeam") or []:
+            if int(p.get("championId") or 0):
+                taken.add(int(p["championId"]))
+        allies = [{"cid": cid_of(p), "pos": _draft_pos(p.get("assignedPosition"))}
+                  for p in sess.get("myTeam") or [] if p.get("cellId") != me]
+        enemies = [{"cid": int(p.get("championId") or 0),
+                    "pos": _draft_pos(p.get("assignedPosition"))}
+                   for p in sess.get("theirTeam") or []]
+        lcu_role = next((r for r, op in OPGG_POSITION.items() if op == pos), None)
+        picks = [int(c) for c in ((role_cfg or {}).get(lcu_role) or {}).get("picks", [])] \
+            if lcu_role else []
+        return {"pos": pos, "hover": hover, "locked": locked, "allies": allies,
+                "enemies": enemies, "taken": sorted(taken),
+                "pickable": sorted(pickable) if pickable else None, "picks": picks}
+
+    def _draft_read(self):
+        """Main-watcher helper: the current champ-select draft, with your role
+        filled in from your recent games when the queue assigns none."""
+        r = self._lcu.get("/lol-champ-select/v1/session")
+        if r.status_code != 200:
+            return None
+        pickable = None
+        try:
+            rp = self._lcu.get("/lol-champ-select/v1/pickable-champion-ids")
+            if rp.status_code == 200 and isinstance(rp.json(), list):
+                pickable = [int(c) for c in rp.json()]
+        except Exception:
+            pass
+        st = self._draft_state_from_session(r.json(), self.cfg.get("roleChampions"), pickable)
+        if st and not st["pos"]:
+            mine = self._scout_cache.get(tuple(self._scout_me)) if self._scout_me else None
+            lane = _scout_main_role((mine or {}).get("deep") or [])
+            st["pos"] = _draft_pos(lane) if lane else ""
+            st["pos_guess"] = bool(st["pos"])
+        return st
+
+    def _draft_mine(self):
+        return (self._scout_cache.get(tuple(self._scout_me)) or {}) if self._scout_me else {}
+
+    def _draft_cands_now(self, st=None):
+        st = st or self._draft_state
+        if not st or not st.get("pos"):
+            return []
+        pk = st.get("pickable")
+        return _draft_candidates(st["pos"], st.get("picks"), self._draft_mine(),
+                                 self._draft_data.get("meta"),
+                                 set(pk) if pk else None, st.get("taken"), st.get("hover"))
+
+    def _draft_kick(self):
+        if self._draft_busy:
+            self._draft_again = True
+            return
+        self._draft_busy = True
+        threading.Thread(target=self._draft_worker, daemon=True).start()
+
+    def _draft_worker(self):
+        try:
+            while True:
+                self._draft_again = False
+                try:
+                    self._draft_fetch_once()
+                except Exception as e:
+                    _dbg(f"[draft] fetch: {e}")
+                if not self._draft_again:
+                    break
+        finally:
+            self._draft_busy = False
+
+    def _draft_fetch_once(self):
+        """Fill self._draft_data for the current draft from op.gg: the lane
+        meta (once per 6 h), each candidate's matchup table and damage type,
+        each ally's damage type and best partners in your role. Everything is
+        kept for the session, so a new pick costs one or two calls."""
+        st = self._draft_state
+        if not st or st.get("locked") or not st.get("pos"):
+            return
+        D, dd = self._draft_data, self.ddragon
+        pos = st["pos"]
+        if not D["meta"] or time.time() - self._draft_meta_at > 6 * 3600:
+            rec = _parse_opgg_record(self._opgg_mcp("lol_list_lane_meta_champions", {
+                "position": "all", "desired_output_fields": [
+                    f"data.positions.{p}[].{{champion,role_rate,win_rate,tier,play}}"
+                    for p in DRAFT_POSITIONS]}))
+            meta = _draft_parse_meta(rec, dd)
+            if any(meta.values()):
+                D["meta"] = meta
+                self._draft_meta_at = time.time()
+                self.after(0, self._render_scouting)
+        meta = D["meta"]
+        allies = [a for a in st["allies"] if a["cid"]]
+        a_lanes = _draft_guess_lanes([a["cid"] for a in allies], meta,
+                                     {a["cid"]: a["pos"] for a in allies if a["pos"]})
+        opp = _draft_opponent(st, meta)
+        ocid = opp["cid"] if opp else 0
+        jobs = []
+        for cid in self._draft_cands_now(st):
+            if ocid and ocid != cid and (cid, ocid, pos) not in D["match"]:
+                jobs.append(("guide", cid, pos))      # the matchup (and role WR)
+            elif (cid, pos) not in D["champ"]:
+                jobs.append(("guide", cid, pos))
+            if cid not in D["dmg"]:
+                jobs.append(("dmg", cid, pos))
+        for a in allies:
+            ap = a_lanes.get(a["cid"]) or ""
+            if a["cid"] not in D["dmg"]:
+                jobs.append(("dmg", a["cid"], ap or "mid"))
+            if ap and ap != pos and (a["cid"], ap, pos) not in D["syn"]:
+                jobs.append(("syn", a["cid"], ap))
+        if not jobs:
+            return
+
+        def run(job):
+            kind, cid, p = job
+            nm = dd.opgg_name(cid) if dd else None
+            try:
+                if not nm:
+                    raise ValueError(f"no op.gg name for {cid}")
+                if kind == "guide":
+                    on = (dd.opgg_name(ocid) if ocid and ocid != cid else None) or nm
+                    j = json.loads(self._opgg_mcp("lol_get_lane_matchup_guide", {
+                        "my_champion": nm, "opponent_champion": on, "position": p}, 30))
+                    g = _draft_parse_guide(j, p)
+                    D["champ"].setdefault((cid, p), g)
+                    if on != nm:
+                        D["match"][(cid, ocid, p)] = g
+                elif kind == "dmg":
+                    rec = _parse_opgg_record(self._opgg_mcp("lol_get_champion_analysis", {
+                        "champion": nm, "position": p, "game_mode": "ranked",
+                        "desired_output_fields": ["data.damage_type"]}))
+                    D["dmg"][cid] = str((((rec or {}).get("data") or {}).get("damage_type")) or "")
+                else:
+                    rec = _parse_opgg_record(self._opgg_mcp("lol_get_champion_synergies", {
+                        "champion": nm, "my_position": p, "synergy_position": pos,
+                        "desired_output_fields": [
+                            "data.synergies[].{synergy_champion_id,play,win_rate}"]}))
+                    rows = (((rec or {}).get("data") or {}).get("synergies")) or []
+                    D["syn"][(cid, p, pos)] = {
+                        int(r["synergy_champion_id"]): (int(r.get("play") or 0),
+                                                        float(r.get("win_rate") or 0))
+                        for r in rows if isinstance(r, dict) and r.get("synergy_champion_id")}
+            except Exception as e:
+                _dbg(f"[draft] {kind} {nm or cid} {p}: {e}")
+                if kind == "guide":   # still score it, on the patch numbers alone
+                    D["champ"].setdefault((cid, p), {
+                        "wr": (meta.get(p) or {}).get(cid, {}).get("wr", 0.5), "vs": {}})
+                    if ocid and ocid != cid:
+                        D["match"][(cid, ocid, p)] = {}
+                elif kind == "dmg":
+                    D["dmg"][cid] = ""
+                else:
+                    D["syn"][(cid, p, pos)] = {}
+            self.after(0, self._render_scouting)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(run, jobs))
+
+    def _draft_model(self):
+        """The PICK SUGGESTIONS block, or None outside your own pick."""
+        st = self._draft_state
+        if not st or st.get("locked"):
+            return None
+        pos = st.get("pos")
+        if not pos:
+            return {"items": [], "sub": "", "note": "",
+                    "empty": "No role to suggest for: this queue assigns none and your "
+                             "recent games don't show a main role."}
+        D = self._draft_data
+        res = _draft_suggest(dict(st, cands=self._draft_cands_now(st)), D, self._draft_mine(),
+                             self.ddragon.name, self.ddragon.tags)
+        opp = res.get("opp")
+        sub = DRAFT_POS_LABEL.get(pos, pos) + (" (from your recent games)" if st.get("pos_guess") else "")
+        if opp:
+            sub += f"  ·  vs {opp['name']}" + ("" if opp["sure"] else " (probably)")
+        else:
+            sub += "  ·  lane opponent not picked yet"
+        items = res["items"]
+        lo = min((e["score"] for e in items), default=0)
+        hi = max((e["score"] for e in items), default=0)
+        out = []
+        for e in items:
+            parts = sorted(e["parts"], key=lambda p: -abs(p[1]))
+            chips = [[l, f"{d:+.0f}", "good" if d >= 0.5 else ("bad" if d <= -0.5 else None)]
+                     for l, d, _w in parts if abs(d) >= 0.5][:4]
+            out.append({
+                "cid": e["cid"], "name": e["name"], "score": f"{e['score']:+.0f}",
+                "mood": "good" if e["score"] >= 0.5 else ("bad" if e["score"] <= -0.5 else None),
+                "frac": round(0.15 + 0.85 * (e["score"] - lo) / (hi - lo), 3) if hi > lo else 1.0,
+                "chips": chips, "hover": e["hover"],
+                "why": "  ".join(w for _l, d, w in parts[:2] if abs(d) >= 0.5) or parts[0][2],
+                "tip": "\n".join(f"{l} {d:+.1f}: {w}" for l, d, w in e["parts"])
+                       + (f"\nTip vs {opp['name']}: {e['tip']}" if e.get("tip") and opp else "")})
+        pending = res.get("pending", 0) + res.get("loading", 0)
+        if pending and not self._draft_busy:
+            self._draft_kick()      # new candidates (e.g. your own games just loaded)
+        note = ("op.gg this patch + your own games; points ≈ win-rate %"
+                + (f"  ·  loading {pending}" if pending else ""))
+        empty = ("Loading op.gg data…" if pending or not D.get("meta") else
+                 f"Nothing to suggest — add champions to your {DRAFT_POS_LABEL.get(pos, pos)} "
+                 f"Pick Priority list.")
+        return {"items": out, "sub": sub, "note": note, "empty": empty}
 
     # ── Champion portrait icons (for the squishy pick/ban chips) ───────────────
     def request_icon_prefetch(self):

@@ -14,6 +14,7 @@ The page model is plain data built by lol_tool (see _scout_card_model):
 
     {"width": px, "scale": 1.0, "mode": "empty" | "list" | "teams",
      "empty": "text", "hint": "text" | None, "bans": {...} | None,
+     "picks": {"items", "sub", "note", "empty"} | None,  # your pick, champ select
      "cards": [card, ...]                       # mode "list"
      "teams": {"ally": "avg Gold II", "enemy": "..."},
      "rows": [(ally card|None, enemy card|None, lane|None), ...]}  # mode "teams"
@@ -652,6 +653,11 @@ class ScoutPainter:
             head_h = max(head_h, y3 + I + s(4))
         y = head_h + s(2)
 
+        # how good they are on the champion they have: a gold-edged strip
+        cl = c.get("champ_line") or None
+        if cl and not c.get("bot") and state != "fetching":
+            y = self._champ_strip(layer, cl, x, right, y, small_lv, hits)
+
         # the numbers: tiles, or one line of them when space is short
         stats = c.get("stats") or []
         if compact:
@@ -760,6 +766,39 @@ class ScoutPainter:
         self._layers[key] = out
         return out
 
+    def _champ_strip(self, layer, cl, x, right, y, small_lv, hits):
+        """'ON LUX  Main  Mastery 44 · 500k  Games 23 of 100  WR 61% …' —
+        the verdict and the numbers behind it, each with a hover reason.
+        Returns the y below it."""
+        s = self.px
+        lh = s(20 if small_lv else 25)
+        self.rrect(layer, (x, y, right, y + lh), s(5), rgba("#0f1d2c", 235),
+                   outline=rgba(GOLD, 95), width=1)
+        tf = self.font("b", 8.5 if small_lv else 9.5)
+        lf = self.font("s", 8.5 if small_lv else 9)
+        vf = self.font("b", 10 if small_lv else 11.5)
+        cy = y + lh / 2
+        name = cl.get("name") or ""
+        sx = x + s(8)
+        title = self.fit(cl.get("title") or "", tf, max(s(30), (right - x) * 0.3))
+        sx += self.text(layer, (sx, cy), title, tf, GOLD, "lm") + s(10)
+        v = cl.get("verdict")
+        if v:
+            text, mood, why = v
+            w_ = self.text(layer, (sx, cy), text, vf, MOOD_COLOR.get(mood, WHITE), "lm")
+            hits.append((sx - s(3), y, sx + w_ + s(3), y + lh, f"{text} on {name}", why))
+            sx += w_ + s(13)
+        for lab, val, mood, why in cl.get("items") or []:
+            need = self.tw(lab, lf) + s(4) + self.tw(val, vf)
+            if sx + need > right - s(6):
+                break
+            x0 = sx
+            sx += self.text(layer, (sx, cy), lab, lf, FAINT, "lm") + s(4)
+            sx += self.text(layer, (sx, cy), val, vf, MOOD_COLOR.get(mood, WHITE), "lm")
+            hits.append((x0 - s(3), y, sx + s(3), y + lh, f"{lab} on {name}: {val}", why))
+            sx += s(12)
+        return y + lh + s(5)
+
     def _pill(self, img, x, y, body, icon, color, font, h, faint=False):
         s = self.px
         w = self.tw(body, font) + s(16) + (icon.width + s(5) if icon else 0)
@@ -861,6 +900,91 @@ class ScoutPainter:
         blocks.append(row)
         return blocks
 
+    def _picks_block(self, b, W, level=MAX_LEVEL):
+        """PICK SUGGESTIONS: up to four champions side by side, best first,
+        each with its total, the parts that moved it (Lane +4 · You -3 …) and,
+        with room, the reasons. Returns [(picture, hits)]; hovering a tile
+        shows every part with its reason."""
+        s = self.px
+        items = b.get("items") or []
+        out = []
+        hdr = Image.new("RGBA", (W, s(22)), (0, 0, 0, 0))
+        tw = self.text(hdr, (0, s(15)), "PICK SUGGESTIONS", self.font("b", 10.5), GOOD)
+        x = tw + s(10)
+        if b.get("sub"):
+            sf = self.font("s", 10)
+            x += self.text(hdr, (x, s(15)), self.fit(b["sub"], sf, W - x - s(4)), sf, GOLD) + s(10)
+        if b.get("note") and W - x > s(60):
+            self.text(hdr, (x, s(15)), self.fit(b["note"], self.font("r", 9.5), W - x - s(2)),
+                      self.font("r", 9.5), FAINT)
+        out.append((hdr, []))
+        if not items:
+            line = Image.new("RGBA", (W, s(22)), (0, 0, 0, 0))
+            self.text(line, (0, s(14)), b.get("empty") or "", self.font("r", 10), FAINT)
+            out.append((line, []))
+            return out
+        why_lines = 3 if level >= 6 else (2 if level >= 5 else (1 if level >= 2 else 0))
+        n = len(items)
+        gap = s(8)
+        cw = int((W - gap * (n - 1)) / n)
+        why_f = self.font("r", 9.5)
+        chip_f = self.font("s", 9.5)
+        P = s(44 if level >= 5 else 32)
+        lines = [self.wrap(e.get("why", ""), why_f, cw - s(20), why_lines) if why_lines else []
+                 for e in items]
+        chip_h = s(18)
+        ch = (s(10) + P + s(8) + chip_h
+              + (max(len(l) for l in lines) * s(15) + s(6) if why_lines else s(4)))
+        row = Image.new("RGBA", (W, ch), (0, 0, 0, 0))
+        hits = []
+        for i, e in enumerate(items):
+            x0 = i * (cw + gap)
+            edge = rgba(GOLD, 200) if e.get("hover") else rgba(GOOD, 110)
+            self.rrect(row, (x0, 0, x0 + cw, ch), s(8), CARD, outline=edge, width=1)
+            port = self.portrait(e.get("cid") or 0, P, rgba(GOOD, 230))
+            row.alpha_composite(port, (x0 + s(10), s(10)))
+            nb = s(18)
+            self.rrect(row, (x0 + s(4), s(4), x0 + s(4) + nb, s(4) + nb), nb // 2, GOOD)
+            self.text(row, (x0 + s(4) + nb / 2, s(4) + nb / 2), str(i + 1),
+                      self.font("b", 9), BG, "mm")
+            tx = x0 + s(10) + P + s(8)
+            sf = self.font("b", 15)
+            sc = e.get("score", "")
+            sw = self.tw(sc, sf)
+            self.text(row, (x0 + cw - s(10), s(10) + P // 2 + s(5)), sc, sf,
+                      MOOD_COLOR.get(e.get("mood"), TEXT), "rs")
+            nf = self.font("b", 11.5)
+            ny = s(10) + P // 2 - s(1)
+            self.text(row, (tx, ny), self.fit(e.get("name", ""), nf, x0 + cw - tx - sw - s(16)),
+                      nf, GOLD)
+            bar_w = x0 + cw - tx - sw - s(18)
+            if bar_w > s(20):
+                self.rrect(row, (tx, ny + s(6), tx + bar_w, ny + s(11)), s(2), PANEL)
+                self.rrect(row, (tx, ny + s(6), tx + max(s(5), bar_w * e.get("frac", 0)), ny + s(11)),
+                           s(2), GOOD)
+            if e.get("hover"):
+                self.text(row, (tx, s(10) + P - s(1)), "your hover", self.font("s", 8.5), GOLD)
+            cy = s(10) + P + s(8)
+            cx = x0 + s(10)
+            for lab, val, mood in e.get("chips") or []:
+                body = f"{lab} {val}"
+                wpx = self.tw(body, chip_f) + s(12)
+                if cx + wpx > x0 + cw - s(8):
+                    break
+                col = MOOD_COLOR.get(mood, MUTED)
+                self.rrect(row, (cx, cy, cx + wpx, cy + chip_h), chip_h // 2, rgba(col, 40),
+                           outline=rgba(col, 150))
+                self.text(row, (cx + s(6), cy + chip_h - s(5)), body, chip_f, col)
+                cx += wpx + s(5)
+            ly = cy + chip_h + s(16)
+            for ln in lines[i]:
+                self.text(row, (x0 + s(10), ly), ln, why_f, MUTED)
+                ly += s(15)
+            hits.append((x0, 0, x0 + cw, ch, f"{e.get('name', '')}: {sc} overall",
+                         e.get("tip", "")))
+        out.append((row, hits))
+        return out
+
     def _text_block(self, W, text, color=FAINT, size=10, max_lines=4):
         f = self.font("r", size)
         lines = self.wrap(text, f, W - self.px(4), max_lines)
@@ -877,6 +1001,14 @@ class ScoutPainter:
         def pic(im, gap):
             out.append((im.height, gap, lambda page, y, im=im: page.alpha_composite(im, (0, y))))
 
+        if m.get("picks"):
+            pl = self._picks_block(m["picks"], W, level)
+            for i, (im, hits) in enumerate(pl):
+                def draw(page, y, im=im, hits=hits):
+                    page.alpha_composite(im, (0, y))
+                    self.hits.extend((int(a), int(b + y), int(c), int(d + y), ti, wh)
+                                     for a, b, c, d, ti, wh in hits)
+                out.append((im.height, s(12) if i == len(pl) - 1 else s(4), draw))
         if m.get("bans"):
             bl = self._bans_block(m["bans"], W, level)
             for i, im in enumerate(bl):

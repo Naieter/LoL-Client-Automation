@@ -1535,7 +1535,13 @@ class TestClientHistoryScouting(unittest.TestCase):
         text = {k: [t for t, _tile, _why in v] for k, v in c["groups"].items()}
         self.assertEqual(text["weak"][0].split(" (")[0], "🎁 Gives first blood")
         self.assertIn("🔥 Ranked hot streak", text["strong"])
-        self.assertTrue(any(t.startswith("📊 5W 0L") for t in text["strong"]))
+        # the champion record moved to the "ON <CHAMPION>" strip
+        self.assertFalse(any(t.startswith("📊") for v in text.values() for t in v))
+        line = c["champ_line"]
+        self.assertEqual(line["title"], "ON CHAMP101")
+        self.assertEqual(line["verdict"][:2], ["Main", "good"])
+        items = {lab: val for lab, val, _m, _w in line["items"]}
+        self.assertEqual((items["Games"], items["WR"]), ("5 of 5", "100%"))
         # every tag carries why the player got it (shown on hover)
         for k, v in c["groups"].items():
             for t, _tile, why in v:
@@ -1608,6 +1614,86 @@ class TestClientHistoryScouting(unittest.TestCase):
         sp.page({"width": 1400, "mode": "list", "cards": [sup], "bans": None, "hint": None})
         self.assertTrue(any(h[4] == "Based on 4 as Support" for h in sp.hits))
 
+    def test_how_good_they_are_on_their_champion(self):
+        """2026-12-12: 'I'm still not seeing how good they are at that
+        particular champion' — the card leads with an ON <CHAMPION> strip."""
+        DAY = 86_400_000
+        now = 1_800_000_000_000
+        def h(cid, win, k=5, d=5, a=5, ago=1):
+            return {"cid": cid, "win": win, "k": k, "d": d, "a": a, "when": now - ago * DAY}
+        # a main: 30 of 100 games on it, winning more and dying less than usual
+        hist = ([h(99, i % 3 != 0, 8, 2, 6) for i in range(30)]
+                + [h(1, i % 2 == 0) for i in range(70)])
+        mast = {99: {"level": 44, "points": 499_872, "last": now - 3 * DAY}}
+        line = lol_tool._scout_on_champ(99, "Lux", mast, hist, {"play": 34, "win": 20}, now)
+        self.assertEqual(line["title"], "ON LUX")
+        self.assertEqual(line["verdict"][:2], ["Main", "good"])
+        self.assertIn("30 of their last 100 games", line["verdict"][2])
+        items = {lab: (val, mood, why) for lab, val, mood, why in line["items"]}
+        self.assertEqual(items["Mastery"][0], "44 · 500k")
+        self.assertIn("last played 3 days ago", items["Mastery"][2])
+        self.assertEqual(items["Games"][0], "30 of 100")
+        self.assertEqual(items["WR"][:2], ("67%", "good"))
+        self.assertIn("50% on their other champions", items["WR"][2])
+        self.assertEqual(items["KDA"][:2], ("7.0", "good"))
+        self.assertEqual(items["Ranked"][:2], ("34g 59%", "good"))
+        self.assertNotIn("Last", items)
+        # a one-trick
+        line = lol_tool._scout_on_champ(99, "Lux", {}, [h(99, True)] * 12, None, now)
+        self.assertEqual(line["verdict"][0], "One-trick")
+        # first time: no mastery, never in their history
+        line = lol_tool._scout_on_champ(99, "Lux", {}, [h(1, True)] * 20, None, now)
+        self.assertEqual(line["verdict"][:2], ["First time", "bad"])
+        self.assertIn("first time", line["verdict"][2])
+        # a little mastery, not played lately → New to it + rusty
+        old = {99: {"level": 2, "points": 3_000, "last": now - 200 * DAY}}
+        line = lol_tool._scout_on_champ(99, "Lux", old, [h(1, True)] * 20, None, now)
+        self.assertEqual(line["verdict"][:2], ["New to it", "bad"])
+        items = {lab: (val, mood) for lab, val, mood, _w in line["items"]}
+        self.assertEqual(items["Last"], ("6 months ago", "bad"))
+        # nothing read yet → nothing to show
+        self.assertIsNone(lol_tool._scout_on_champ(99, "Lux", None, None, None, now))
+        self.assertIsNone(lol_tool._scout_on_champ(0, "", {}, [], None, now))
+
+    def test_champion_record_sources(self):
+        g = {"mapId": 11, "queueId": 420, "gameDuration": 1829, "gameId": 7,
+             "gameCreation": 123,
+             "participants": [{"championId": 99, "stats": {
+                 "win": True, "kills": 3, "deaths": 1, "assists": 9,
+                 "totalMinionsKilled": 150, "neutralMinionsKilled": 12}}]}
+        self.assertEqual(lol_tool._mh_light(g),
+                         {"gid": "7", "cid": 99, "win": True, "k": 3, "d": 1, "a": 9,
+                          "cs": 162, "dur": 1829, "when": 123})
+        self.assertIsNone(lol_tool._mh_light(dict(g, mapId=12)))           # ARAM
+        self.assertIsNone(lol_tool._mh_light(dict(g, queueId=850)))        # bots
+        self.assertIsNone(lol_tool._mh_light(dict(g, gameDuration=200)))   # remake
+        self.assertIsNone(lol_tool._mh_light({}))
+        m = lol_tool._scout_mastery_map([
+            {"championId": 99, "championLevel": 44, "championPoints": 499872,
+             "lastPlayTime": 5}, {"bad": 1}])
+        self.assertEqual(m, {99: {"level": 44, "points": 499872, "last": 5}})
+        # the card uses the client's mastery + history and op.gg's season record
+        dd = MagicMock()
+        dd.find_id_fuzzy.return_value = 99
+        data = {"prof": {"pool_all": [{"id": 99, "name": "Lux", "play": 10, "win": 7}]},
+                "games": [], "ok": True, "deep": [],
+                "mastery": {99: {"level": 10, "points": 120_000, "last": 0}},
+                "hist": [{"cid": 99, "win": True, "k": 1, "d": 1, "a": 1, "when": 0}] * 4}
+        c = lol_tool._scout_card_model({"name": "Foe", "tag": "NA1", "champ": "Lux"},
+                                       data, (), dd, source="champ select", lane="MIDDLE")
+        items = {lab: val for lab, val, _m, _w in c["champ_line"]["items"]}
+        self.assertEqual(c["champ_line"]["verdict"][0], "Experienced")
+        self.assertEqual((items["Mastery"], items["Games"], items["Ranked"]),
+                         ("10 · 120k", "4 of 4", "10g 70%"))
+        # painted as a strip whose parts explain themselves on hover
+        from scout_paint import ScoutPainter
+        sp = ScoutPainter(None)
+        for W in (700, 1400):
+            sp.page({"width": W, "mode": "list", "cards": [c], "bans": None, "hint": None})
+            titles = [hh[4] for hh in sp.hits]
+            self.assertIn("Experienced on Lux", titles)
+            self.assertTrue(any(t.startswith("Mastery on Lux") for t in titles))
+
     def test_duo_tags_say_why(self):
         roster = [{"name": "A", "tag": "1"}, {"name": "B", "tag": "2"}]
         g = [{"gid": i} for i in range(1, 5)]
@@ -1675,6 +1761,8 @@ class _FreezeHost:
     _scout_copy_cache    = lol_tool.App._scout_copy_cache
     _scout_pending       = lol_tool.App._scout_pending
     _scout_force_refresh = lol_tool.App._scout_force_refresh
+    _scout_fill_snapshot = lol_tool.App._scout_fill_snapshot
+    _scout_entry_done    = staticmethod(lol_tool.App._scout_entry_done)
 
     def __init__(self, loaded=False):
         self.loaded = loaded
@@ -1689,8 +1777,8 @@ class _FreezeHost:
         self._scout_assets = None
         self._scout_roster = [{"name": "A", "tag": "1", "ally": True},
                               {"name": "B", "tag": "2", "ally": False}]
-        self._scout_cache = {("A", "1"): {"prof": {}, "deep": []},
-                             ("B", "2"): {"prof": {}, "deep": []}}
+        self._scout_cache = {("A", "1"): {"prof": {}, "deep": [], "hist": [], "mastery": {}},
+                             ("B", "2"): {"prof": {}, "deep": [], "hist": [], "mastery": {}}}
 
     def _scout_game_loaded(self):
         return self.loaded
@@ -1954,6 +2042,41 @@ class TestPaintedScouting(unittest.TestCase):
         h._scout_unfreeze()
         self.assertFalse(h._scout_frozen)
         self.assertIs(h._scout_view_cache(), h._scout_cache)
+
+    def test_a_lookup_finishing_mid_game_updates_its_card(self):
+        """2026-12-12: Briar's card stayed 'looking them up' 32 minutes into
+        the game until Refresh. A lookup still running when the loading
+        screen ended now fills in its card; complete cards stay held."""
+        h = _FreezeHost(loaded=False)
+        h._scout_check_loading()
+        del h._scout_cache[("B", "2")]                  # B's lookup still running
+        h.loaded = True
+        h._scout_check_loading()
+        self.assertTrue(h._scout_frozen)
+        self.assertNotIn(("B", "2"), h._scout_view_cache())
+        h.scheduled.clear()
+        h._scout_cache[("B", "2")] = {"prof": {"tier": "GOLD"}, "deep": None}   # op.gg in
+        h._render_scouting()
+        self.assertEqual(len(h.scheduled), 1)
+        self.assertEqual(h._scout_view_cache()[("B", "2")]["prof"], {"tier": "GOLD"})
+        h._scout_render_job = None
+        h.scheduled.clear()
+        h._render_scouting()                            # nothing new: no repaint
+        self.assertEqual(h.scheduled, [])
+        h._scout_cache[("B", "2")] = {"prof": {"tier": "GOLD"}, "deep": ["d"],
+                                      "hist": [], "mastery": {}}               # all in
+        h._render_scouting()
+        self.assertEqual(len(h.scheduled), 1)
+        self.assertEqual(h._scout_view_cache()[("B", "2")]["deep"], ["d"])
+        # once complete, the card is held like the rest
+        h._scout_render_job = None
+        h.scheduled.clear()
+        h._scout_cache[("B", "2")] = dict(h._scout_cache[("B", "2")], deep=["again"])
+        h._scout_cache[("A", "1")] = dict(h._scout_cache[("A", "1")], deep=["x"])
+        h._render_scouting()
+        self.assertEqual(h.scheduled, [])
+        self.assertEqual(h._scout_view_cache()[("B", "2")]["deep"], ["d"])
+        self.assertEqual(h._scout_view_cache()[("A", "1")]["deep"], [])
 
     def test_started_mid_game_fills_once_then_holds(self):
         h = _FreezeHost(loaded=True)                   # loading screen missed
@@ -2309,6 +2432,221 @@ class TestDodge(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+class TestPickSuggestions(unittest.TestCase):
+    """Champ select: what to pick, from your role's patch numbers, the lane
+    matchup, your own record, your allies' picks and what the team lacks."""
+
+    NAMES = {103: "Ahri", 157: "Yasuo", 238: "Zed", 134: "Syndra", 254: "Vi",
+             86: "Garen", 222: "Jinx", 54: "Malphite"}
+
+    class _DD:
+        def __init__(self, names):
+            self.n = names
+        def find_id_fuzzy(self, name):
+            return next((c for c, v in self.n.items() if v == name), None)
+        def name(self, c):
+            return self.n.get(int(c), f"Champion {c}")
+        def tags(self, c):
+            return ["Tank"] if int(c) == 54 else []
+
+    def _meta(self):
+        rec = {"data": {"positions": {
+            "mid": [{"champion": "Ahri", "role_rate": 0.96, "win_rate": 0.50, "tier": 2, "play": 2500},
+                    {"champion": "Yasuo", "role_rate": 0.5, "win_rate": 0.49, "tier": 3, "play": 2000},
+                    {"champion": "Zed", "role_rate": 0.8, "win_rate": 0.50, "tier": 2, "play": 1800},
+                    {"champion": "Syndra", "role_rate": 0.9, "win_rate": 0.51, "tier": 1, "play": 900}],
+            "jungle": [{"champion": "Vi", "role_rate": 0.95, "win_rate": 0.51, "tier": 2, "play": 900}],
+            "top": [{"champion": "Garen", "role_rate": 0.9, "win_rate": 0.52, "tier": 1, "play": 1600},
+                    {"champion": "Malphite", "role_rate": 0.8, "win_rate": 0.53, "tier": 1, "play": 1900}],
+            "adc": [{"champion": "Jinx", "role_rate": 0.95, "win_rate": 0.51, "tier": 2, "play": 3000}],
+            "support": []}}}
+        return lol_tool._draft_parse_meta(rec, self._DD(self.NAMES))
+
+    def _mine(self):
+        hist = ([{"cid": 103, "win": True}] * 7 + [{"cid": 103, "win": False}] * 3)
+        return {"hist": hist, "mastery": {103: {"points": 300_000}}}
+
+    def _data(self):
+        return {"meta": self._meta(),
+                "champ": {(103, "mid"): {"wr": 0.50, "vs": {238: (430, 188)}},
+                          (157, "mid"): {"wr": 0.49, "vs": {238: (300, 165)}}},
+                "dmg": {103: "AP", 157: "AD", 254: "AD", 86: "AD", 222: "AD"},
+                "syn": {(254, "jungle", "mid"): {103: (1499, 0.52)}}}
+
+    def _state(self, **kw):
+        st = {"pos": "mid", "hover": 0, "picks": [157],
+              "allies": [{"cid": 254, "pos": "jungle"}, {"cid": 86, "pos": ""},
+                         {"cid": 222, "pos": "adc"}],
+              "enemies": [{"cid": 238, "pos": ""}, {"cid": 0, "pos": ""}],
+              "taken": [], "pickable": None, "cands": [157, 103]}
+        st.update(kw)
+        return st
+
+    def test_parsers(self):
+        meta = self._meta()
+        self.assertAlmostEqual(meta["mid"][103]["rr"], 0.96)
+        self.assertEqual(meta["top"][54]["tier"], 1)
+        g = lol_tool._draft_parse_guide({"data": {
+            "summary": {"positions": [{"name": "TOP", "stats": {"win_rate": 0.53}},
+                                      {"name": "MID", "stats": {"win_rate": 0.4969}}]},
+            "counters": [{"champion_id": 517, "play": 157, "win": 70},
+                         {"champion_id": "bad"}],
+            "summoner_spells": [{"play": 3000, "win": 1550}, {"play": 269, "win": 135}],
+            "lane_advantage_champion": "EVEN", "opponent_champion_tip": "Charm after his E."}},
+            "mid")
+        self.assertAlmostEqual(g["wr"], 0.4969)          # the asked role, not the first
+        self.assertEqual(g["vs"], {517: (157, 70)})
+        self.assertEqual((g["games"], g["wins"]), (3269, 1685))
+        self.assertEqual((g["adv"], g["tip"]), ("EVEN", "Charm after his E."))
+        self.assertEqual(lol_tool._draft_pos("middle"), "mid")
+        self.assertEqual(lol_tool._draft_pos("UTILITY"), "support")
+        self.assertEqual(lol_tool._draft_pos("adc"), "adc")
+        self.assertEqual(lol_tool._draft_pos(""), "")
+
+    def test_enemy_lanes_are_guessed_from_role_rates(self):
+        meta = self._meta()
+        self.assertEqual(lol_tool._draft_guess_lanes([238, 86], meta), {238: "mid", 86: "top"})
+        # a known lane is respected and taken
+        got = lol_tool._draft_guess_lanes([238, 86], meta, {86: "mid"})
+        self.assertEqual(got[86], "mid")
+        self.assertNotEqual(got[238], "mid")
+
+    def test_candidates_are_your_champions_for_the_role(self):
+        meta = self._meta()
+        got = lol_tool._draft_candidates("mid", [157], self._mine(), meta,
+                                         pickable={103, 157, 134}, taken={134})
+        self.assertEqual(got, [157, 103])          # Syndra taken, Zed not owned
+        got = lol_tool._draft_candidates("mid", [157], self._mine(), meta, hover=103)
+        self.assertEqual(got[:2], [103, 157])      # your hover first
+        self.assertIn(134, got)                    # short list: the role's best fill in
+
+    def test_suggestions_weigh_lane_you_allies_and_team(self):
+        res = lol_tool._draft_suggest(self._state(), self._data(), self._mine(),
+                                      self.NAMES.get, self._DD(self.NAMES).tags)
+        self.assertEqual(res["opp"]["name"], "Zed")
+        self.assertTrue(res["opp"]["sure"])
+        self.assertEqual([e["name"] for e in res["items"]], ["Ahri", "Yasuo"])
+        ahri = {p[0]: p for p in res["items"][0]["parts"]}
+        self.assertLess(ahri["Lane"][1], -5)                    # 44% into Zed
+        self.assertIn("against Zed over 430 games", ahri["Lane"][2])
+        self.assertAlmostEqual(ahri["You"][1], 5.5, places=1)   # 7-3, 300k mastery
+        self.assertIn("7 wins, 3 losses", ahri["You"][2])
+        self.assertAlmostEqual(ahri["Allies"][1], 1.0, places=1)
+        self.assertIn("with Vi 52%", ahri["Allies"][2])
+        self.assertEqual(ahri["Team"][1], 2.5)
+        self.assertIn("adds magic", ahri["Team"][2])
+        self.assertTrue(ahri["Team"][2][0].isupper())
+        yas = {p[0]: p for p in res["items"][1]["parts"]}
+        self.assertGreater(yas["Lane"][1], 5)
+        self.assertEqual(yas["You"][1], -5.0)
+        self.assertEqual(yas["Team"][1], -2.5)
+        self.assertIn("armor", yas["Team"][2])
+        self.assertAlmostEqual(res["items"][0]["score"], 3.26, places=1)
+        # the matchup's own (bigger) sample wins over the table, with op.gg's call + tip
+        d = self._data()
+        d["match"] = {(103, 238, "mid"): {"games": 2460, "wins": 1262, "adv": "Zed",
+                                          "tip": "Hold E until he Ws in."}}
+        res = lol_tool._draft_suggest(self._state(), d, self._mine(), self.NAMES.get)
+        ahri = next(e for e in res["items"] if e["cid"] == 103)
+        lane = next(p for p in ahri["parts"] if p[0] == "Lane")
+        self.assertIn("51% against Zed over 2,460 games", lane[2])
+        self.assertIn("Zed has the upper hand", lane[2])
+        self.assertGreater(lane[1], 0)
+        self.assertEqual(ahri["tip"], "Hold E until he Ws in.")
+        # no table row and the matchup not fetched yet → loading, not "no data"
+        d = self._data()
+        d["champ"][(103, "mid")]["vs"] = {}
+        res = lol_tool._draft_suggest(self._state(), d, self._mine(), self.NAMES.get)
+        self.assertEqual(res["loading"], 1)
+        self.assertTrue(any(p[2].startswith("Loading Ahri against Zed")
+                            for e in res["items"] for p in e["parts"]))
+        # not loaded yet → counted as pending, not scored
+        res = lol_tool._draft_suggest(self._state(cands=[157, 103, 134]), self._data(),
+                                      self._mine(), self.NAMES.get)
+        self.assertEqual(res["pending"], 1)
+        # no enemy picked: no lane part; a tank helps a team without one
+        d = self._data()
+        d["champ"][(54, "mid")] = {"wr": 0.5, "vs": {}}
+        res = lol_tool._draft_suggest(self._state(enemies=[], cands=[54]), d, self._mine(),
+                                      self.NAMES.get, self._DD(self.NAMES).tags)
+        self.assertIsNone(res["opp"])
+        parts = {p[0]: p for p in res["items"][0]["parts"]}
+        self.assertNotIn("Lane", parts)
+        self.assertIn("No tank on your team", parts["Team"][2])
+
+    def test_your_hover_is_always_shown(self):
+        d = self._data()
+        for c in (134, 54, 86):
+            d["champ"][(c, "mid")] = {"wr": 0.56, "vs": {}}
+        res = lol_tool._draft_suggest(self._state(hover=157, cands=[157, 103, 134, 54, 86]),
+                                      d, self._mine(), self.NAMES.get, n=2)
+        self.assertEqual(len(res["items"]), 2)
+        self.assertTrue(any(e["hover"] and e["cid"] == 157 for e in res["items"]))
+
+    def _session(self, my_done=False):
+        return {"localPlayerCellId": 2,
+                "myTeam": [{"cellId": 0, "championId": 254, "assignedPosition": "jungle"},
+                           {"cellId": 2, "championId": 0, "championPickIntent": 103,
+                            "assignedPosition": "middle"},
+                           {"cellId": 1, "championId": 0, "championPickIntent": 222,
+                            "assignedPosition": "bottom"}],
+                "theirTeam": [{"cellId": 5, "championId": 238}, {"cellId": 6, "championId": 0}],
+                "bans": {"myTeamBans": [55], "theirTeamBans": [64]},
+                "actions": [[{"type": "pick", "actorCellId": 0, "completed": True, "championId": 254},
+                             {"type": "pick", "actorCellId": 2, "completed": my_done,
+                              "championId": 103}]]}
+
+    def test_state_from_the_champ_select_session(self):
+        st = lol_tool.App._draft_state_from_session(
+            self._session(), {"middle": {"picks": [157, 103]}}, [103, 157])
+        self.assertEqual(st["pos"], "mid")
+        self.assertEqual(st["hover"], 103)
+        self.assertFalse(st["locked"])
+        self.assertEqual(st["taken"], [55, 64, 238, 254])
+        self.assertEqual([(a["cid"], a["pos"]) for a in st["allies"]], [(254, "jungle"), (222, "adc")])
+        self.assertEqual([e["cid"] for e in st["enemies"]], [238, 0])
+        self.assertEqual(st["picks"], [157, 103])
+        self.assertEqual(st["pickable"], [103, 157])
+        self.assertTrue(lol_tool.App._draft_state_from_session(self._session(True))["locked"])
+        self.assertIsNone(lol_tool.App._draft_state_from_session({"localPlayerCellId": 9,
+                                                                  "myTeam": []}))
+
+    def _host(self, state):
+        import types as _t
+        h = _t.SimpleNamespace(_draft_state=state, _draft_data=self._data(),
+                               _draft_busy=True, ddragon=self._DD(self.NAMES),
+                               _draft_kick=lambda: None)
+        h._draft_mine = lambda: self._mine()
+        h._draft_cands_now = lambda st=None: lol_tool.App._draft_cands_now(h, st)
+        return h
+
+    def test_page_block_and_hover_reasons(self):
+        st = self._state(cands=None, picks=[157], hover=0)
+        h = self._host(st)
+        b = lol_tool.App._draft_model(h)
+        self.assertIn("Mid", b["sub"])
+        self.assertIn("vs Zed", b["sub"])
+        names = [e["name"] for e in b["items"]]
+        self.assertEqual(names[:2], ["Ahri", "Yasuo"])
+        ahri = b["items"][0]
+        self.assertEqual(ahri["score"], "+3")
+        self.assertEqual(ahri["mood"], "good")
+        self.assertEqual(ahri["chips"][0][0], "Lane")      # biggest part first
+        self.assertIn("Team +2.5:", ahri["tip"])
+        self.assertIsNone(lol_tool.App._draft_model(self._host(dict(st, locked=True))))
+        from scout_paint import ScoutPainter
+        sp = ScoutPainter(None)
+        for W in (700, 1400):
+            sp.page({"width": W, "mode": "list", "cards": [], "picks": b})
+            hits = [hh for hh in sp.hits if hh[4].startswith("Ahri:")]
+            self.assertEqual(len(hits), 1, W)
+            self.assertIn("Lane", hits[0][5])
+        # empty block still paints
+        sp.page({"width": 700, "mode": "list", "cards": [],
+                 "picks": {"items": [], "sub": "Mid", "note": "", "empty": "Loading op.gg data…"}})
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
     suite  = unittest.TestSuite()
@@ -2337,6 +2675,7 @@ if __name__ == "__main__":
         TestGoldDiff,
         TestQuietWhenIdle,
         TestDodge,
+        TestPickSuggestions,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 
