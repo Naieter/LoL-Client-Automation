@@ -2985,6 +2985,160 @@ class TestShopFix(unittest.TestCase):
                              ["PersistedSettings.json", "game.cfg"])   # no temp file left
 
 
+class TestBlindPickRole(unittest.TestCase):
+    """Blind pick / custom games assign no position: runes and items still
+    need a role for op.gg."""
+
+    def test_role_from_your_lists_then_op_gg(self):
+        cfg = {"top": {"picks": [86, 133]}, "middle": {"picks": [133, 103]},
+               "jungle": {"picks": [64]}}
+        self.assertEqual(lol_tool._role_from_lists(133, cfg), "middle")   # highest on mid
+        self.assertEqual(lol_tool._role_from_lists(86, cfg), "top")
+        self.assertEqual(lol_tool._role_from_lists(999, cfg), "")
+        meta = {"top": {133: {"rr": 0.7}}, "mid": {133: {"rr": 0.2}}, "adc": {222: {"rr": 0.9}}}
+        self.assertEqual(lol_tool._role_from_meta(133, meta), "top")
+        self.assertEqual(lol_tool._role_from_meta(222, meta), "bottom")
+        self.assertEqual(lol_tool._role_from_meta(5, meta), "")
+        self.assertEqual(lol_tool._role_from_meta(5, None), "")
+
+    def _engine(self, cfg):
+        logs = []
+        eng = lol_tool.AutoEngine(MagicMock(), lambda: cfg, logs.append)
+        eng._dd = MagicMock()
+        eng._dd.name.side_effect = lambda c: {133: "Quinn", 7: "Leblanc"}.get(c, "?")
+        return eng, logs
+
+    def test_unassigned_role_is_chosen_once_per_champion(self):
+        eng, logs = self._engine({"roleChampions": {"top": {"picks": [133]}}})
+        with patch.object(lol_tool, "_opgg_post") as post:
+            self.assertEqual(eng._role_for_unassigned(133), "top")
+            self.assertEqual(eng._role_for_unassigned(133), "top")
+            post.assert_not_called()                       # your lists were enough
+        self.assertEqual(len(logs), 1)
+        self.assertIn("Quinn is on your Top list", logs[0])
+
+    def test_unlisted_champion_uses_op_gg_then_mid(self):
+        eng, logs = self._engine({"roleChampions": {}})
+        rec = {"data": {"positions": {"mid": [{"champion": "Leblanc", "role_rate": 0.9}]}}}
+        eng._dd.find_id_fuzzy.side_effect = lambda n: 7 if n == "Leblanc" else 0
+        with patch.object(lol_tool, "_opgg_post", return_value="x"), \
+                patch.object(lol_tool, "_parse_opgg_record", return_value=rec):
+            self.assertEqual(eng._role_for_unassigned(7), "middle")
+            self.assertIn("op.gg's most-played role for Leblanc", logs[-1])
+            self.assertEqual(eng._role_for_unassigned(8), "middle")   # nothing known: mid
+            self.assertIn("no role data", logs[-1])
+
+    def test_runes_import_asks_op_gg_with_the_chosen_role(self):
+        eng, logs = self._engine({"roleChampions": {"top": {"picks": [133]}}})
+        eng._dd.opgg_name.return_value = "quinn"
+        seen = []
+        eng._opgg_runes = lambda name, pos, mode: seen.append((name, pos, mode)) or None
+        eng._lcu.get.return_value = MagicMock(status_code=404)
+        with patch.object(lol_tool.time, "sleep"):
+            eng._import_runes_spells(133, "", True, False)
+        self.assertEqual(seen, [("quinn", "top", "ranked")])
+
+
+class TestRunePageRoom(unittest.TestCase):
+    """The client refuses a new rune page with "max pages reached" (laptop,
+    2026-12-22): the tool overwrites its own page and frees a slot when full."""
+
+    class FakeClient:
+        def __init__(self, pages, limit, owned=None, max_custom=None):
+            self.pages = [dict(x) for x in pages]
+            self.owned = limit if owned is None else owned
+            self.max_custom = limit if max_custom is None else max_custom
+            self.calls, self.next_id, self.current = [], 900, None
+
+        def _r(self, code, body=None, text=""):
+            r = MagicMock(status_code=code, text=text)
+            r.json.return_value = body
+            return r
+
+        def custom(self):
+            return [x for x in self.pages if x.get("isDeletable")]
+
+        def get(self, ep, **kw):
+            if ep.endswith("/inventory"):
+                return self._r(200, {"ownedPageCount": self.owned})
+            return self._r(200, [dict(x) for x in self.pages])
+
+        def post(self, ep, body=None):
+            self.calls.append(("post", body["name"]))
+            if len(self.custom()) >= self.max_custom:
+                return self._r(400, None, '{"errorCode":"RPC_ERROR","message":"max pages reached"}')
+            self.next_id += 1
+            self.pages.append(dict(body, id=self.next_id, isDeletable=True, isEditable=True))
+            return self._r(200, {})
+
+        def put(self, ep, body=None):
+            self.calls.append(("put", ep))
+            if ep.endswith("/currentpage"):
+                self.current = body
+                return self._r(204)
+            pid = int(ep.rsplit("/", 1)[1])
+            for x in self.pages:
+                if x["id"] == pid:
+                    x.update(body)
+            return self._r(200, {})
+
+        def delete(self, ep):
+            pid = int(ep.rsplit("/", 1)[1])
+            self.calls.append(("delete", pid))
+            self.pages = [x for x in self.pages if x["id"] != pid]
+            return self._r(204)
+
+    BUILTIN = [{"id": i, "name": f"Preset {i}", "isEditable": False, "isDeletable": False}
+               for i in range(1, 6)]
+
+    def _engine(self, client):
+        logs = []
+        eng = lol_tool.AutoEngine(client, lambda: {}, logs.append)
+        return eng, logs
+
+    def test_overwrites_its_own_page_without_needing_a_slot(self):
+        c = self.FakeClient(self.BUILTIN + [
+            {"id": 50, "name": "Auto: Quinn", "isEditable": True, "isDeletable": True},
+            {"id": 51, "name": "My page", "isEditable": True, "isDeletable": True,
+             "lastModifiedTime": 1}], limit=2)
+        eng, logs = self._engine(c)
+        r = eng._write_rune_page("Auto: Zed", 8100, 8000, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([x["name"] for x in c.custom()], ["Auto: Zed", "My page"])
+        self.assertEqual(c.current, 50)
+        self.assertNotIn("post", [k for k, _ in c.calls])
+
+    def test_wrong_slot_count_still_gets_a_page(self):
+        # The client reports more slots than it allows (the laptop case).
+        c = self.FakeClient(self.BUILTIN + [
+            {"id": 60, "name": "Old page", "isEditable": True, "isDeletable": True,
+             "lastModifiedTime": 5},
+            {"id": 61, "name": "Older page", "isEditable": True, "isDeletable": True,
+             "lastModifiedTime": 2}], limit=2, owned=20)
+        eng, logs = self._engine(c)
+        r = eng._write_rune_page("Auto: Zed", 8100, 8000, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(sorted(x["name"] for x in c.custom()), ["Auto: Zed", "Old page"])
+        self.assertIn(("delete", 61), c.calls)               # the least recently changed
+        self.assertIn('replaced your page "Older page"', logs[-1])
+
+    def test_built_in_pages_do_not_count_against_the_limit(self):
+        c = self.FakeClient(self.BUILTIN + [
+            {"id": 70, "name": "Mine", "isEditable": True, "isDeletable": True}], limit=3)
+        eng, logs = self._engine(c)
+        self.assertFalse(eng._make_rune_room())               # 1 of 3 used: nothing deleted
+        eng._write_rune_page("Auto: Zed", 8100, 8000, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(sorted(x["name"] for x in c.custom()), ["Auto: Zed", "Mine"])
+        self.assertNotIn("delete", [k for k, _ in c.calls])
+
+    def test_no_deletable_page_gives_the_error_back(self):
+        c = self.FakeClient(self.BUILTIN, limit=0)
+        eng, logs = self._engine(c)
+        r = eng._write_rune_page("Auto: Zed", 8100, 8000, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(len(c.pages), 5)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
@@ -3017,6 +3171,8 @@ if __name__ == "__main__":
         TestPickSuggestions,
         TestAutofillMastery,
         TestShopFix,
+        TestBlindPickRole,
+        TestRunePageRoom,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.32.0"
+APP_VERSION = "1.33.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -2065,6 +2065,28 @@ def _draft_parse_meta(rec, ddragon=None):
     return out
 
 
+def _role_from_lists(cid, role_cfg):
+    """The role whose pick list has this champion highest (earliest), or ""
+    — the tool's own lists say where you play it."""
+    best = None
+    for i, role in enumerate(ROLES):
+        picks = [int(c) for c in ((role_cfg or {}).get(role) or {}).get("picks") or []]
+        if int(cid) in picks:
+            rank = (picks.index(int(cid)), i)
+            if best is None or rank < best[0]:
+                best = (rank, role)
+    return best[1] if best else ""
+
+
+def _role_from_meta(cid, meta):
+    """The role this champion is played in most this patch (op.gg lane meta,
+    {op.gg position: {cid: {rr}}}), as a client role key, or ""."""
+    lcu_of = {v: k for k, v in OPGG_POSITION.items()}
+    best = max(((rows.get(int(cid)) or {}).get("rr", 0.0), pos)
+               for pos, rows in (meta or {}).items()) if meta else (0.0, "")
+    return lcu_of.get(best[1], "") if best[0] > 0 else ""
+
+
 def _draft_parse_guide(j, pos=""):
     """lol_get_lane_matchup_guide (JSON) → {"wr": win rate in `pos`, "vs":
     {opponent id: (games, wins)}, "games", "wins", "adv", "tip"}.
@@ -2710,6 +2732,7 @@ class AutoEngine:
         self._runes_key      = None
         self._items_key      = None
         self._last_role      = None
+        self.__dict__.pop("_unassigned_roles", None)   # blind-pick roles: per champ select
         self._last_state_key = None   # force [tick] on first poll
         self._aram_initial      = None
         self._aram_user_choice  = None
@@ -3393,6 +3416,43 @@ class AutoEngine:
                     daemon=True,
                 ).start()
 
+    def _role_for_unassigned(self, champ_id: int) -> str:
+        """Blind pick and custom games assign no position, but op.gg runes and
+        items need one. Use the role whose pick list has this champion highest,
+        else the role op.gg says it's played in most this patch, else mid.
+        Remembered per champion, so runes and items agree and it logs once."""
+        cache = self.__dict__.setdefault("_unassigned_roles", {})
+        lock = self.__dict__.setdefault("_unassigned_lock", threading.Lock())
+        with lock:
+            if champ_id in cache:
+                return cache[champ_id]
+            label = self._dd.name(champ_id) if self._dd else f"#{champ_id}"
+            role = _role_from_lists(champ_id, (self._cfg() or {}).get("roleChampions"))
+            why = f"{label} is on your {ROLE_LABEL.get(role, role)} list"
+            if not role:
+                meta = getattr(self, "_lane_meta", None)
+                if not meta or time.time() - getattr(self, "_lane_meta_at", 0) > 6 * 3600:
+                    try:
+                        rec = _parse_opgg_record(_opgg_post({
+                            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "lol_list_lane_meta_champions", "arguments": {
+                                "position": "all", "desired_output_fields": [
+                                    f"data.positions.{p}[].{{champion,role_rate}}"
+                                    for p in DRAFT_POSITIONS]}}}, 15))
+                        meta = _draft_parse_meta(rec, self._dd)
+                        if any(meta.values()):
+                            self._lane_meta, self._lane_meta_at = meta, time.time()
+                    except Exception as e:
+                        _dbg(f"[role] lane meta: {e}")
+                role = _role_from_meta(champ_id, meta)
+                why = f"op.gg's most-played role for {label}"
+            if not role:
+                role, why = "middle", "no role data for it"
+            self._log(f"No assigned role (blind pick / custom game) — importing for "
+                      f"{ROLE_LABEL.get(role, role)}: {why}.")
+            cache[champ_id] = role
+            return role
+
     def _import_runes_spells(self, champ_id: int, position: str,
                              do_runes: bool = True, do_spells: bool = True):
         """Import the meta rune page and/or summoner spells for the locked-in
@@ -3403,6 +3463,8 @@ class AutoEngine:
         if not (do_runes or do_spells):
             return
         try:
+            if not (position or "").strip():
+                position = self._role_for_unassigned(champ_id)
             champ_name = self._dd.opgg_name(champ_id) if self._dd else None
             aram       = (position or "").lower() == ARAM_ROLE
             mode       = "aram" if aram else "ranked"
@@ -3449,15 +3511,8 @@ class AutoEngine:
             # ── Apply runes ──
             if do_runes:
                 if prim and sub and len(perks) >= 6:
-                    self._make_rune_room()
-                    rp = self._lcu.post("/lol-perks/v1/pages", {
-                        "name":            f"Auto: {label}",
-                        "primaryStyleId":  int(prim),
-                        "subStyleId":      int(sub),
-                        "selectedPerkIds": [int(x) for x in perks],
-                        "current":         True,
-                    })
-                    if rp.status_code in (200, 201):
+                    rp = self._write_rune_page(f"Auto: {label}", prim, sub, perks)
+                    if rp.status_code in (200, 201, 204):
                         self._log(f"Imported meta runes for {label}.")
                     else:
                         self._log(f"[runes] page create HTTP {rp.status_code} {rp.text[:120]}")
@@ -3535,22 +3590,71 @@ class AutoEngine:
             self._log(f"[runes] op.gg fetch failed: {e}")
             return None
 
-    def _make_rune_room(self):
-        """Delete an editable rune page if we're at the page limit, so a new
-        one can be created. Prefers deleting a previous 'Auto:' page."""
+    def _write_rune_page(self, name, prim, sub, perks, ours=("Auto:",)):
+        """Put a rune page in the client and make it current. Overwrites a page
+        the tool made before (name starts with one of `ours`) in place, so no
+        free slot is needed; otherwise creates one, freeing a slot first. If
+        the client still answers "max pages reached" (the slot count it
+        reports can be wrong — 2026-12-22, laptop), frees one and retries
+        once. Returns the last response."""
+        body = {"name": name, "primaryStyleId": int(prim), "subStyleId": int(sub),
+                "selectedPerkIds": [int(x) for x in perks], "current": True}
         try:
-            inv   = self._lcu.get("/lol-perks/v1/inventory").json()
-            limit = int(inv.get("ownedPageCount", 2) or 2)
             pages = self._lcu.get("/lol-perks/v1/pages").json()
-            editable = [p for p in pages if p.get("isEditable") or p.get("isDeletable")]
-            if len(pages) >= limit and editable:
-                target = next(
-                    (p for p in editable if str(p.get("name", "")).startswith("Auto:")),
-                    editable[0],
-                )
-                self._lcu.delete(f"/lol-perks/v1/pages/{target.get('id')}")
         except Exception:
-            pass
+            pages = []
+        pages = pages if isinstance(pages, list) else []
+        mine = [x for x in pages if str(x.get("name", "")).startswith(tuple(ours))
+                and (x.get("isEditable") or x.get("isDeletable"))]
+        for extra in mine[1:]:              # keep a single page of ours
+            self._lcu.delete(f"/lol-perks/v1/pages/{extra.get('id')}")
+        if mine:
+            pid = mine[0].get("id")
+            r = self._lcu.put(f"/lol-perks/v1/pages/{pid}", dict(body, id=pid))
+            if r.status_code in (200, 201, 204):
+                self._lcu.put("/lol-perks/v1/currentpage", pid)
+                return r
+            _dbg(f"[runes] overwrite page {pid}: HTTP {r.status_code} {r.text[:120]}")
+            self._lcu.delete(f"/lol-perks/v1/pages/{pid}")
+        self._make_rune_room()
+        r = self._lcu.post("/lol-perks/v1/pages", body)
+        if r.status_code == 400 and "max pages" in (r.text or "").lower():
+            if self._make_rune_room(force=True):
+                r = self._lcu.post("/lol-perks/v1/pages", body)
+        return r
+
+    def _make_rune_room(self, force=False):
+        """Delete an editable rune page if we're at the page limit, so a new
+        one can be created (`force`: the client said it's full, whatever the
+        counts say). Prefers a page the tool made, then the least recently
+        changed one. Returns True if a page was deleted."""
+        try:
+            pages = self._lcu.get("/lol-perks/v1/pages").json()
+            editable = [p for p in pages if p.get("isDeletable")
+                        or (p.get("isEditable") and p.get("isDeletable") is None)]
+            if not force:
+                inv   = self._lcu.get("/lol-perks/v1/inventory").json()
+                limit = int(inv.get("ownedPageCount", 2) or 2)
+                # The limit counts your own pages; the list also holds the
+                # client's built-in (not editable) ones.
+                if len(editable) < limit:
+                    return False
+            if not editable:
+                return False
+            target = next(
+                (p for p in editable
+                 if str(p.get("name", "")).startswith(("Auto:", "op.gg:"))),
+                min(editable, key=lambda p: p.get("lastModifiedTime") or 0),
+            )
+            r = self._lcu.delete(f"/lol-perks/v1/pages/{target.get('id')}")
+            if r.status_code in (200, 204):
+                self._log(f"Rune pages full — replaced your page "
+                          f"\"{target.get('name', '')}\".")
+                return True
+            _dbg(f"[runes] delete page: HTTP {r.status_code} {r.text[:120]}")
+        except Exception as e:
+            _dbg(f"[runes] make room: {e}")
+        return False
 
     def _opgg_items(self, champ_name: str, opgg_pos: str, mode: str = "ranked"):
         """op.gg Diamond+ item IDs for a champion + role (or ARAM, mode="aram").
@@ -3604,6 +3708,8 @@ class AutoEngine:
         """Build and push an op.gg Diamond+ item set for the locked-in champion
         to the League client. Worker thread. Replaces our own prior set."""
         try:
+            if not (position or "").strip():
+                position = self._role_for_unassigned(champ_id)
             champ_name = self._dd.opgg_name(champ_id) if self._dd else None
             aram       = (position or "").lower() == ARAM_ROLE
             mode       = "aram" if aram else "ranked"
@@ -9603,24 +9709,10 @@ class App(tk.Tk):
                          args=(combo,), daemon=True).start()
 
     def _apply_rune_page(self, name, prim, sub, perks):
-        """Create a rune page and make it current, replacing any prior page we
-        created and freeing a slot if the client is at its page limit."""
-        try:
-            pages = self._lcu.get("/lol-perks/v1/pages").json()
-        except Exception:
-            pages = []
-        for p in pages if isinstance(pages, list) else []:
-            if (str(p.get("name", "")).startswith("op.gg:")
-                    and (p.get("isDeletable") or p.get("isEditable"))):
-                self._lcu.delete(f"/lol-perks/v1/pages/{p.get('id')}")
-        self._engine._make_rune_room()   # frees a slot if still at the limit
-        return self._lcu.post("/lol-perks/v1/pages", {
-            "name":            name,
-            "primaryStyleId":  int(prim),
-            "subStyleId":      int(sub),
-            "selectedPerkIds": [int(x) for x in perks],
-            "current":         True,
-        })
+        """Put the rune page in the client and make it current, overwriting a
+        page this tool made before and freeing a slot if the client is full."""
+        return self._engine._write_rune_page(name, prim, sub, perks,
+                                             ours=("op.gg:", "Auto:"))
 
     def _apply_combo_worker(self, combo):
         champ = (self._build_champ_var.get() or "Build").strip()
@@ -9634,7 +9726,7 @@ class App(tk.Tk):
                 rp = self._apply_rune_page(f"op.gg: {champ}",
                                            combo["primary_page_id"],
                                            combo["secondary_page_id"], perks)
-                runes_ok = getattr(rp, "status_code", 0) in (200, 201)
+                runes_ok = getattr(rp, "status_code", 0) in (200, 201, 204)
 
             sids = _order_spells(combo.get("spell_ids", []), self.cfg)
             spells_status = None
