@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.29.0"
+APP_VERSION = "1.30.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -653,6 +653,49 @@ def _build_summary_lines(data) -> list:
         rows.append(("Runes", (prim[0] if prim else "")
                      + (("  ·  " if prim else "") + pages if pages else "")))
     return rows
+
+
+# ── op.gg Auto-fill: champion mastery when ranked data runs short ────────────
+AUTOFILL_WANT     = 3      # every role ends up with at least this many picks
+AUTOFILL_RANKED   = 5      # most picks taken from ranked stats
+AUTOFILL_ROLE_MIN = 0.20   # a mastery champion fits a role played there ≥20% of the time
+
+
+def _autofill_role_picks(ranked, role_rates, mastery, want=AUTOFILL_WANT,
+                         max_ranked=AUTOFILL_RANKED, min_rate=AUTOFILL_ROLE_MIN):
+    """Picks per role: your ranked champions first (best first), then — when a
+    role has fewer than `want` — your highest-mastery champions that are
+    played in that role, until it has `want`.
+
+    ranked     {role: [champion id, …]} best first, from your ranked stats
+    role_rates {champion id: {role: share of its games in that role}} — op.gg's
+               lane meta, plus 1.0 for any role you played it in recently
+    mastery    {champion id: mastery points}
+    Returns {role: (ids, ids added from mastery)} for every role in ROLES."""
+    out = {}
+    by_points = sorted((c for c, p in (mastery or {}).items() if p and p > 0),
+                       key=lambda c: (-mastery[c], c))
+    for role in ROLES:
+        ids = []
+        for cid in (ranked or {}).get(role, []):
+            if cid not in ids:
+                ids.append(cid)
+            if len(ids) >= max_ranked:
+                break
+        added = []
+        if len(ids) < want:
+            for cid in by_points:
+                if len(ids) >= want:
+                    break
+                rates = (role_rates or {}).get(cid) or {}
+                fits = rates.get(role, 0.0) >= min_rate or (
+                    rates and max(rates, key=rates.get) == role)
+                if cid in ids or not fits:
+                    continue
+                ids.append(cid)
+                added.append(cid)
+        out[role] = (ids, added)
+    return out
 
 
 # ── DDragon champion data ─────────────────────────────────────────────────────
@@ -4987,7 +5030,7 @@ class OpGGDialog(tk.Toplevel):
         opts.pack(padx=20, pady=(0, 10), anchor="w")
         self._do_picks = tk.BooleanVar(value=True)
         self._do_bans  = tk.BooleanVar(value=True)
-        tk.Checkbutton(opts, text="Fill picks  (from your stats)",
+        tk.Checkbutton(opts, text="Fill picks  (your ranked stats, then mastery)",
                        variable=self._do_picks, bg=DARK, fg=TEXT,
                        activebackground=DARK, selectcolor=PANEL).pack(
             side="left", padx=(0, 12))
@@ -10811,9 +10854,8 @@ class App(tk.Tk):
             if games > 0:
                 champ_stats[name] = (games, wins)
 
-        if not champ_stats:
-            status_fn("No season champion stats found — play more ranked games.", RED)
-            return None
+        # No ranked games this season is fine: champion mastery fills the
+        # roles instead (see _autofill_role_picks).
 
         # ── Parse meta champion→role map (role_rate = fraction of games in that lane) ──
         # Response: Positions([...top...],[...mid...],[...jungle...],[...adc...],[...support...]))
@@ -10823,12 +10865,12 @@ class App(tk.Tk):
             return None
 
         role_order = ["top", "middle", "jungle", "bottom", "utility"]
-        champ_role: dict = {}  # name -> (role, rate)
+        champ_role: dict = {}  # name -> {role: rate}, every lane it's played in
         for role, segment in zip(role_order, pos_m.group(1).split("],[")):
             for mo in _re.finditer(r'Top\("([^"]+)",([\d.]+)\)', segment):
                 name, rate = mo.group(1), float(mo.group(2))
-                if name not in champ_role or rate > champ_role[name][1]:
-                    champ_role[name] = (role, rate)
+                champ_role.setdefault(name, {})[role] = max(
+                    rate, champ_role.get(name, {}).get(role, 0.0))
 
         # ── Fetch recent match history for exact role overrides ───────────────
         status_fn("Cross-referencing recent games for role accuracy…")
@@ -10872,19 +10914,24 @@ class App(tk.Tk):
                         hist_extra[champ][1] += 1
 
         # ── Combine ───────────────────────────────────────────────────────────
+        def _main_role(name):
+            rates = champ_role.get(name)
+            return max(rates, key=rates.get) if rates else None
+
         rows = []
         for name, (season_g, season_w) in champ_stats.items():
-            role = hist_role.get(name) or (champ_role.get(name, (None,))[0])
+            role = hist_role.get(name) or _main_role(name)
             if not role:
                 continue
             extra_g, extra_w = hist_extra.get(name, [0, 0])
             rows.append((role, name, season_g + extra_g, season_w + extra_w))
+        # A role you played a champion in recently fits it, whatever the meta says.
+        for name, role in hist_role.items():
+            if role:
+                champ_role.setdefault(name, {})[role] = 1.0
 
-        if not rows:
-            status_fn("No champion-role matches found.", RED)
-            return None
-
-        # Fetch mastery 4+ champions for the role-fill fallback
+        # Champion mastery (every champion, any level) fills roles that ranked
+        # data leaves short of AUTOFILL_WANT picks.
         mastery_by_id: dict = {}   # champ_id -> champion_points
         try:
             mr = self._lcu.get(
@@ -10892,15 +10939,21 @@ class App(tk.Tk):
             )
             if mr.status_code == 200:
                 for m in mr.json():
-                    if m.get("championLevel", 0) >= 4:
-                        mastery_by_id[int(m["championId"])] = int(
-                            m.get("championPoints", 0)
-                        )
+                    pts = int(m.get("championPoints", 0) or 0)
+                    if pts > 0:
+                        mastery_by_id[int(m["championId"])] = pts
         except Exception:
             pass
 
+        if not rows and not mastery_by_id:
+            status_fn("No ranked games this season and no champion mastery to fill from.", RED)
+            return None
         total = sum(g for _, _, g, _ in rows)
-        status_fn(f"Found {len(rows)} champions from {total} season games (recent games weighted 2×).")
+        if rows:
+            status_fn(f"Found {len(rows)} champions from {total} season games (recent games "
+                      f"weighted 2×); champion mastery fills roles with fewer than {AUTOFILL_WANT}.")
+        else:
+            status_fn("No ranked games this season — filling picks from champion mastery.")
         return rows, champ_role, mastery_by_id
 
     @staticmethod
@@ -10923,14 +10976,18 @@ class App(tk.Tk):
         for role in by_role:
             by_role[role].sort(reverse=True)
 
-        # Build champ_id → primary role for champions with ≥30 % role rate.
-        # Used to decide whether a mastery champion "belongs" in a given role.
-        common_role_by_id: dict = {}
-        for opgg_name, (meta_role, rate) in champ_role.items():
-            if rate >= 0.3:
-                cid = self.ddragon.find_id(opgg_name)
-                if cid is not None:
-                    common_role_by_id[cid] = meta_role
+        # champ_id → {role: share of its games there}, to decide which roles a
+        # mastery champion fits.
+        rates_by_id: dict = {}
+        for opgg_name, rates in champ_role.items():
+            cid = self.ddragon.find_id(opgg_name)
+            if cid is not None:
+                rates_by_id[cid] = dict(rates)
+        ranked_ids: dict = {}
+        for role, scored in by_role.items():
+            ranked_ids[role] = [c for c in (self.ddragon.find_id(n) for _, n in scored)
+                                if c is not None]
+        plan = _autofill_role_picks(ranked_ids, rates_by_id, mastery_by_id)
 
         changed: list = []
         for role in ROLES:
@@ -10938,28 +10995,13 @@ class App(tk.Tk):
                 role, {"picks": [], "bans": []}
             )
             if do_picks:
-                ids = []
-                for _, name in by_role.get(role, [])[:5]:
-                    cid = self.ddragon.find_id(name)
-                    if cid is not None:
-                        ids.append(cid)
-
-                # Supplement with mastery 4+ champs commonly played in this role
-                if len(ids) < 3 and mastery_by_id:
-                    added_names: list = []
-                    for cid in sorted(mastery_by_id, key=mastery_by_id.__getitem__,
-                                      reverse=True):
-                        if len(ids) >= 5:
-                            break
-                        if cid in ids or common_role_by_id.get(cid) != role:
-                            continue
-                        ids.append(cid)
-                        added_names.append(self.ddragon.name(cid) or str(cid))
-                    if added_names:
-                        self.log(
-                            f"op.gg auto-fill: added mastery picks for "
-                            f"{ROLE_LABEL[role]} — {', '.join(added_names)}."
-                        )
+                ids, added = plan[role]
+                if added:
+                    self.log(
+                        f"op.gg auto-fill: not enough ranked games for "
+                        f"{ROLE_LABEL[role]} — added by champion mastery: "
+                        f"{', '.join(self.ddragon.name(c) or str(c) for c in added)}."
+                    )
 
                 if ids:
                     rc["picks"] = ids

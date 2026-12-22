@@ -2759,6 +2759,104 @@ class TestPickSuggestions(unittest.TestCase):
         self.assertEqual(got, [(103, "Ahri")])
 
 
+class TestAutofillMastery(unittest.TestCase):
+    """op.gg Auto-fill: champion mastery fills a role when ranked data is short."""
+    IDS = {"Garen": 86, "Darius": 122, "Ahri": 103, "Lux": 99, "Lee Sin": 64,
+           "Jinx": 222, "Thresh": 412, "Yasuo": 157, "Sett": 875}
+
+    class _DD:
+        def __init__(self, ids):
+            self.ids, self.names = ids, {v: k for k, v in ids.items()}
+        def find_id(self, n):
+            return self.ids.get(n)
+        def name(self, c):
+            return self.names.get(c, "")
+
+    META = ('LaneMeta(Positions([Top("Garen",0.95),Top("Darius",0.9),Top("Sett",0.6),'
+            'Top("Yasuo",0.25)],[Top("Ahri",0.95),Top("Yasuo",0.7),Top("Lux",0.3)],'
+            '[Top("Lee Sin",0.9)],[Top("Jinx",0.95)],[Top("Thresh",0.9),Top("Lux",0.6),'
+            'Top("Sett",0.3)]))')
+
+    def test_ranked_first_then_mastery_up_to_three(self):
+        rates = {86: {"top": .95}, 122: {"top": .9}, 875: {"top": .6, "utility": .3},
+                 157: {"middle": .7, "top": .25}, 103: {"middle": .95},
+                 99: {"utility": .6, "middle": .3}, 64: {"jungle": .9},
+                 222: {"bottom": .95}, 412: {"utility": .9}}
+        mastery = {157: 400_000, 99: 300_000, 875: 200_000, 412: 90_000, 86: 50_000, 64: 0}
+        plan = lol_tool._autofill_role_picks(
+            {"top": [122], "middle": [103, 157, 99, 1, 2, 3]}, rates, mastery)
+        self.assertEqual(plan["top"], ([122, 157, 875], [157, 875]))   # mastery order, fits top
+        self.assertEqual(plan["middle"][1], [])                        # enough ranked: untouched
+        self.assertEqual(plan["middle"][0], [103, 157, 99, 1, 2])      # still at most 5
+        self.assertEqual(plan["utility"], ([99, 875, 412], [99, 875, 412]))
+        self.assertEqual(plan["jungle"], ([], []))                     # no points on Lee Sin
+        self.assertEqual(plan["bottom"], ([], []))
+        # a champion's own main role always fits, even under the 20% bar
+        plan = lol_tool._autofill_role_picks({}, {7: {"top": .15, "middle": .1}}, {7: 10})
+        self.assertEqual(plan["top"][0], [7])
+        self.assertEqual(plan["middle"][0], [])
+
+    def _run(self, profile, hist="", mastery=()):
+        import types as _t
+        bodies = []
+
+        def post(body, timeout=15, on_retry=None):
+            bodies.append(body["params"]["name"])
+            return {"lol_get_summoner_profile": profile,
+                    "lol_list_lane_meta_champions": self.META,
+                    "lol_list_summoner_matches": hist}[body["params"]["name"]]
+
+        class R:
+            status_code = 200
+            def json(self):
+                return [{"championId": c, "championPoints": p, "championLevel": 1}
+                        for c, p in mastery]
+
+        logs, status = [], []
+        h = _t.SimpleNamespace(
+            _lcu=_t.SimpleNamespace(get=lambda path: R()),
+            ddragon=self._DD(self.IDS), cfg={"roleChampions": {}}, log=logs.append,
+            _refresh_all=lambda: None, request_icon_prefetch=lambda: None)
+        h._opgg_role = lol_tool.App._opgg_role
+        with patch.object(lol_tool, "_opgg_post", post), \
+                patch.object(lol_tool, "save_config"):
+            res = lol_tool.App._opgg_fetch(h, "Me", "NA1", "na",
+                                           lambda m, c=None: status.append(m))
+            if res is not None:
+                lol_tool.App._opgg_apply(h, *res, True, False,
+                                         _t.SimpleNamespace(destroy=lambda: None))
+        picks = {r: v["picks"] for r, v in h.cfg["roleChampions"].items()}
+        return res, picks, logs, status
+
+    def test_no_ranked_games_fills_every_role_from_mastery(self):
+        res, picks, logs, status = self._run(
+            "Summoner(most_champions=null)",
+            mastery=[(157, 500_000), (86, 300_000), (99, 200_000), (412, 100_000),
+                     (64, 80_000), (222, 70_000), (103, 60_000), (875, 50_000)])
+        self.assertIsNotNone(res)
+        self.assertIn("filling picks from champion mastery", status[-1])
+        self.assertEqual(picks["top"], [157, 86, 875])        # Yasuo plays top 25%
+        self.assertEqual(picks["middle"], [157, 99, 103])
+        self.assertEqual(picks["utility"], [99, 412, 875])
+        self.assertEqual(picks["jungle"], [64])
+        self.assertEqual(picks["bottom"], [222])
+        self.assertTrue(any("not enough ranked games for Top" in l for l in logs))
+
+    def test_some_ranked_games_are_kept_first(self):
+        profile = ('ChampionStat(86,12,8,4,null,"Garen"),'
+                   'ChampionStat(103,9,5,4,null,"Ahri"),ChampionStat(99,7,4,3,null,"Lux")')
+        res, picks, logs, status = self._run(profile, mastery=[(122, 900_000), (875, 1)])
+        self.assertEqual(picks["top"], [86, 122, 875])        # ranked Garen, then mastery
+        self.assertEqual(picks["middle"], [103])               # no mastery champ fits mid
+        self.assertEqual(picks["utility"], [99, 875])          # ranked Lux, then Sett
+
+    def test_nothing_at_all_says_so(self):
+        res, picks, logs, status = self._run("Summoner(most_champions=null)")
+        self.assertIsNone(res)
+        self.assertIn("no champion mastery", status[-1])
+        self.assertEqual(picks, {})
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
@@ -2789,6 +2887,7 @@ if __name__ == "__main__":
         TestQuietWhenIdle,
         TestDodge,
         TestPickSuggestions,
+        TestAutofillMastery,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 
