@@ -2641,9 +2641,122 @@ class TestPickSuggestions(unittest.TestCase):
             hits = [hh for hh in sp.hits if hh[4].startswith("Ahri:")]
             self.assertEqual(len(hits), 1, W)
             self.assertIn("Lane", hits[0][5])
+            self.assertIn("Click to select Ahri in the client.", hits[0][5])
+            self.assertEqual(hits[0][6], ("pick", b["items"][0]["cid"]))   # a click hovers it
         # empty block still paints
         sp.page({"width": 700, "mode": "list", "cards": [],
                  "picks": {"items": [], "sub": "Mid", "note": "", "empty": "Loading op.gg data…"}})
+
+    def test_your_open_pick_action(self):
+        S = self._session()
+        S["actions"][0][1]["id"] = 7
+        act = lol_tool.App._draft_pick_action(S)
+        self.assertEqual(act["id"], 7)
+        self.assertIsNone(lol_tool.App._draft_pick_action(self._session(True)))   # locked
+        self.assertIsNone(lol_tool.App._draft_pick_action({"localPlayerCellId": None}))
+        self.assertIsNone(lol_tool.App._draft_pick_action(None))
+        # the one in progress wins over a later one
+        S["actions"].append([{"type": "pick", "actorCellId": 2, "completed": False,
+                              "isInProgress": True, "id": 9}])
+        self.assertEqual(lol_tool.App._draft_pick_action(S)["id"], 9)
+
+    def _select_host(self, session, patch_ok=True, pickable=None):
+        import types as _t
+        S = self
+
+        class R:
+            def __init__(self, code, body=None):
+                self.status_code, self._b, self.text = code, body, ""
+            def json(self):
+                return self._b
+
+        class LCU:
+            def __init__(self):
+                self.patches = []
+            def get(self, path):
+                return R(200, session) if path.endswith("/session") else R(404)
+            def patch(self, path, body):
+                self.patches.append((path, body))
+                return R(204 if patch_ok else 500)
+
+        lcu = LCU()
+        eng = lol_tool.AutoEngine(lcu, lambda: {}, lambda m: None)
+        eng._get_pickable_ids = lambda: set(pickable if pickable is not None else range(1000))
+        logs = []
+        h = _t.SimpleNamespace(_lcu=lcu, _engine=eng, ddragon=S._DD(S.NAMES),
+                               cfg={"autoPick": True}, log=logs.append,
+                               _draft_state=None, after=lambda ms, f: None,
+                               _render_scouting=lambda: None,
+                               _draft_read=lambda: {"hover": 157})
+        h._draft_pick_action = lol_tool.App._draft_pick_action
+        h._draft_state_from_session = lol_tool.App._draft_state_from_session
+        return h, lcu, eng, logs
+
+    def test_clicking_a_suggestion_hovers_it_in_the_client(self):
+        S = self._session()
+        S["actions"][0][1].update(id=7, isInProgress=True)
+        h, lcu, eng, logs = self._select_host(S)
+        lol_tool.App._draft_select(h, 157, "Yasuo")
+        self.assertEqual(len(lcu.patches), 1)
+        path, body = lcu.patches[0]
+        self.assertTrue(path.endswith("/actions/7"))
+        self.assertEqual(body["championId"], 157)
+        self.assertFalse(body["completed"])                 # hover only, never a lock
+        self.assertEqual(eng._user_pick[7], 157)            # auto-pick locks this one
+        self.assertIn("Selected Yasuo", logs[-1])
+        self.assertEqual(h._draft_state, {"hover": 157})    # shown right away
+
+    def test_a_taken_or_refused_champion_is_not_selected(self):
+        S = self._session()
+        S["actions"][0][1]["id"] = 7
+        h, lcu, eng, logs = self._select_host(S)
+        lol_tool.App._draft_select(h, 238, "Zed")            # the enemy has it
+        self.assertEqual(lcu.patches, [])
+        self.assertIn("banned, taken or not owned", logs[-1])
+        h, lcu, eng, logs = self._select_host(S, pickable={103})
+        lol_tool.App._draft_select(h, 157, "Yasuo")           # not owned
+        self.assertEqual(lcu.patches, [])
+        h, lcu, eng, logs = self._select_host(self._session(True))
+        lol_tool.App._draft_select(h, 157, "Yasuo")           # already locked in
+        self.assertEqual(lcu.patches, [])
+        self.assertIn("no pick of yours is open", logs[-1])
+        h, lcu, eng, logs = self._select_host(S, patch_ok=False)
+        eng._user_pick[7] = 103
+        lol_tool.App._draft_select(h, 157, "Yasuo")           # the client said no
+        self.assertEqual(eng._user_pick[7], 103)             # your earlier choice stands
+        self.assertIn("didn't accept", logs[-1])
+
+    def test_champ_select_opens_the_scouting_tab_until_you_lock(self):
+        import types as _t
+        shown = []
+        locked = [None]
+        h = _t.SimpleNamespace(after=lambda ms, f: f(), _show_page=shown.append,
+                               _my_locked_champion=lambda: locked[0])
+        go = lambda ph: lol_tool.App._on_phase_change(h, ph)
+        go("Lobby"); go("Matchmaking"); go("ReadyCheck")
+        self.assertEqual(shown, [])
+        go("ChampSelect")
+        self.assertEqual(shown, ["Scouting"])
+        go("ChampSelect")                       # no re-switch if you moved away
+        self.assertEqual(shown, ["Scouting"])
+        go("GameStart"); go("EndOfGame"); go("Lobby")
+        locked[0] = "Ahri"                       # (re)started with your pick already locked
+        go("ChampSelect")
+        self.assertEqual(shown, ["Scouting"])
+
+    def test_click_on_the_page_goes_to_the_tile_under_it(self):
+        import types as _t, threading as _th
+        got, done = [], _th.Event()
+        cv = _t.SimpleNamespace(canvasx=lambda v: v, canvasy=lambda v: v)
+        h = _t.SimpleNamespace(_scout_canvas=cv, _scout_hits=[
+            (0, 0, 100, 50, "Dies early", "why"),                       # a tag: no click
+            (0, 60, 200, 160, "Ahri: +3 overall", "tip", ("pick", 103))])
+        h._draft_select = lambda cid, name: (got.append((cid, name)), done.set())
+        lol_tool.App._scout_click(h, 10, 10)
+        self.assertFalse(done.wait(0.2))
+        lol_tool.App._scout_click(h, 50, 100)
+        self.assertTrue(done.wait(2))
+        self.assertEqual(got, [(103, "Ahri")])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

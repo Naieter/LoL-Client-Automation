@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.28.0"
+APP_VERSION = "1.29.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -6826,6 +6826,9 @@ class App(tk.Tk):
         self._scout_tip_for = self._scout_mouse = None
         canvas.bind("<Motion>", lambda e: self._scout_hover(e.x, e.y))
         canvas.bind("<Leave>", self._scout_leave)
+        # clicking a pick suggestion hovers that champion in champ select
+        canvas.bind("<Button-1>", lambda e: self._scout_click(e.x, e.y))
+        self._scout_cursor = ""
         self._scout_canvas = canvas
         self._render_scouting(force=True)
 
@@ -7939,13 +7942,17 @@ class App(tk.Tk):
         px, py = cv.canvasx(x), cv.canvasy(y)
         hit = next((h for h in self._scout_hits
                     if h[0] <= px < h[2] and h[1] <= py < h[3]), None)
+        cur = "hand2" if hit is not None and len(hit) > 6 and hit[6] else ""
+        if cur != getattr(self, "_scout_cursor", ""):
+            self._scout_cursor = cur
+            cv.config(cursor=cur)
         if hit == self._scout_tip_for:
             return
         self._scout_tip_hide()
         if hit is None or not (hit[4] or hit[5]):
             return
         self._scout_tip_for = hit
-        x0, y0, x1, y1, title, why = hit
+        x0, y0, x1, y1, title, why = hit[:6]
         z = max(1.0, self._scout_zoom)
         pad, gap, wrap = round(10 * z), round(4 * z), round(430 * z)
         size = max(9, round(10 * z))
@@ -7975,6 +7982,22 @@ class App(tk.Tk):
                                   outline="#785a28", width=max(1, round(z)),
                                   tags="scout_tip")
         cv.tag_lower(box, t1)
+
+    def _scout_click(self, x, y):
+        """A click on the page: a pick suggestion (hit with ("pick", cid))
+        is hovered in champ select on a worker thread."""
+        cv = self._scout_canvas
+        if cv is None:
+            return
+        px, py = cv.canvasx(x), cv.canvasy(y)
+        hit = next((h for h in self._scout_hits
+                    if h[0] <= px < h[2] and h[1] <= py < h[3] and len(h) > 6 and h[6]), None)
+        if hit is None:
+            return
+        kind, cid = hit[6][0], hit[6][1]
+        if kind == "pick" and cid:
+            name = hit[4].split(":")[0]
+            threading.Thread(target=self._draft_select, args=(cid, name), daemon=True).start()
 
     def _scout_tip_hide(self, *_):
         self._scout_tip_for = None
@@ -8185,6 +8208,63 @@ class App(tk.Tk):
             st["pos"] = _draft_pos(lane) if lane else ""
             st["pos_guess"] = bool(st["pos"])
         return st
+
+    @staticmethod
+    def _draft_pick_action(sess):
+        """Your own pick action that isn't locked yet (the one in progress
+        first), or None. Hovering = PATCHing its championId, not completing."""
+        if not isinstance(sess, dict):
+            return None
+        me = sess.get("localPlayerCellId")
+        if me is None:
+            return None
+        acts = [a for g in sess.get("actions") or [] for a in g or []
+                if a.get("type") == "pick" and a.get("actorCellId") == me]
+        if any(a.get("completed") for a in acts):
+            return None
+        open_ = [a for a in acts if not a.get("completed")]
+        return next((a for a in open_ if a.get("isInProgress")), open_[0] if open_ else None)
+
+    def _draft_select(self, cid, name=""):
+        """Clicked a pick suggestion: hover that champion in the client (never
+        locks it). It becomes your pick the same way a hover by hand does, so
+        auto-pick locks it instead of the priority list. Worker thread."""
+        cid = int(cid or 0)
+        name = name or (self.ddragon.name(cid) if self.ddragon else f"#{cid}")
+        eng = self._engine
+        try:
+            r = self._lcu.get("/lol-champ-select/v1/session")
+            sess = r.json() if r.status_code == 200 else None
+            act = self._draft_pick_action(sess)
+            if not cid or act is None:
+                self.log(f"Can't select {name}: no pick of yours is open in champ select.")
+                return
+            st = self._draft_state_from_session(sess) or {}
+            pickable = eng._get_pickable_ids()
+            if cid in set(st.get("taken") or ()) or cid not in pickable:
+                self.log(f"Can't select {name}: it's banned, taken or not owned.")
+                return
+            aid = int(act.get("id", -1))
+            before = eng._user_pick.get(aid)
+            # Claim it as your pick BEFORE the hover lands, so the auto-pick
+            # loop never re-hovers its own choice over it in between.
+            eng._user_pick[aid] = cid
+            eng._pick_rejected.get(aid, set()).discard(cid)
+            if eng._commit_action(act, cid, complete=False):
+                self.log(f"Selected {name} from the pick suggestions"
+                         + (" — that's what will be locked." if self.cfg.get("autoPick") else "."))
+                draft = self._draft_read()          # show the new hover right away
+                if draft is not None:
+                    self._draft_state = draft
+                    self.after(0, self._render_scouting)
+            else:
+                if before is None:
+                    eng._user_pick.pop(aid, None)
+                else:
+                    eng._user_pick[aid] = before
+                self.log(f"The client didn't accept {name} as your hover.")
+        except Exception as e:
+            self.log(f"Selecting {name} failed: {e}")
 
     def _draft_mine(self):
         return (self._scout_cache.get(tuple(self._scout_me)) or {}) if self._scout_me else {}
@@ -8462,7 +8542,7 @@ class App(tk.Tk):
         self._nav_button(sidebar, "Dashboard")
         self._nav_button(sidebar, "Champions")
         self._nav_button(sidebar, "Builds")
-        self._nav_button(sidebar, "Scouting", suffix="(beta)", suffix_fg=RED)
+        self._nav_button(sidebar, "Scouting")
         self._nav_button(sidebar, "Logs")
         tk.Frame(sidebar, bg=EDGE_GOLD, height=1).pack(
             fill="x", padx=18, pady=(14, 14))
@@ -9973,12 +10053,27 @@ class App(tk.Tk):
         os._exit(0)
 
     def _on_phase_change(self, phase):
-        """Engine callback: reset ready state on champ select, update overlay."""
+        """Engine callback: reset ready state on champ select, update overlay.
+        Entering champ select opens the Scouting tab (pick suggestions) until
+        your pick locks — lock-in then switches to Builds. Only the tab
+        changes: the window is never raised or focused."""
+        locked = None
+        if phase == "ChampSelect" and getattr(self, "_prev_phase", "") != "ChampSelect":
+            try:
+                locked = self._my_locked_champion()     # engine thread: LCU call here
+            except Exception:
+                locked = None
+
         def _do():
             prev = getattr(self, "_prev_phase", "")
             self._prev_phase = phase
             if phase == "ChampSelect":
                 self._party_ready = False
+                if prev != "ChampSelect" and not locked:
+                    try:
+                        self._show_page("Scouting")
+                    except Exception:
+                        pass
             if prev == "ReadyCheck" and phase in ("Lobby", "Matchmaking"):
                 self._party_ready = False
             if hasattr(self, "_overlay"):

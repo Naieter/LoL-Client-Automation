@@ -980,8 +980,13 @@ class ScoutPainter:
             for ln in lines[i]:
                 self.text(row, (x0 + s(10), ly), ln, why_f, MUTED)
                 ly += s(15)
+            cid = int(e.get("cid") or 0)
+            tip = e.get("tip", "")
+            if cid:
+                tip = (tip + "\n\n" if tip else "") + f"Click to select {e.get('name', '')} in the client."
+            # 7th element: what a click does — hover this champion in champ select
             hits.append((x0, 0, x0 + cw, ch, f"{e.get('name', '')}: {sc} overall",
-                         e.get("tip", "")))
+                         tip, ("pick", cid) if cid else None))
         out.append((row, hits))
         return out
 
@@ -1006,8 +1011,8 @@ class ScoutPainter:
             for i, (im, hits) in enumerate(pl):
                 def draw(page, y, im=im, hits=hits):
                     page.alpha_composite(im, (0, y))
-                    self.hits.extend((int(a), int(b + y), int(c), int(d + y), ti, wh)
-                                     for a, b, c, d, ti, wh in hits)
+                    self.hits.extend((int(h[0]), int(h[1] + y), int(h[2]), int(h[3] + y)) + tuple(h[4:])
+                                     for h in hits)
                 out.append((im.height, s(12) if i == len(pl) - 1 else s(4), draw))
         if m.get("bans"):
             bl = self._bans_block(m["bans"], W, level)
