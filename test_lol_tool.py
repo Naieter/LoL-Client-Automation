@@ -2857,6 +2857,94 @@ class TestAutofillMastery(unittest.TestCase):
         self.assertEqual(picks, {})
 
 
+class TestShopFix(unittest.TestCase):
+    """League's saved shop size cuts off the Item Sets tab: the tool clears it."""
+
+    def _persisted(self):
+        return {"description": "x", "files": [
+            {"name": "Game.cfg", "sections": [
+                {"name": "HUD", "settings": [
+                    {"name": "GlobalScale", "value": "1.0000"},
+                    {"name": "ItemShopPrevX", "value": "531"},
+                    {"name": "ItemShopResizeWidth", "value": "264"},
+                    {"name": "ShopScale", "value": "0.4444"},
+                    {"name": "MinimapScale", "value": "2.0700"}]},
+                {"name": "ItemShop", "settings": [
+                    {"name": "NativeOffsetX", "value": "0.0437"}]}]},
+            {"name": "Input.ini", "sections": [
+                {"name": "HUD", "settings": [{"name": "ShopScale", "value": "keep"}]}]}]}
+
+    def test_persisted_settings_lose_only_the_shop_size(self):
+        d = self._persisted()
+        gone = lol_tool._shop_fix_persisted(d)
+        self.assertEqual(gone, {"ItemShopPrevX": "531", "ItemShopResizeWidth": "264",
+                                "ShopScale": "0.4444"})
+        hud = [x["name"] for x in d["files"][0]["sections"][0]["settings"]]
+        self.assertEqual(hud, ["GlobalScale", "MinimapScale"])
+        self.assertEqual(d["files"][0]["sections"][1]["settings"][0]["value"], "0.0437")
+        self.assertEqual(d["files"][1]["sections"][0]["settings"][0]["value"], "keep")
+        self.assertEqual(lol_tool._shop_fix_persisted(d), {})       # nothing left to do
+
+    def test_game_cfg_loses_only_the_shop_size(self):
+        cfg = ("[General]\r\nShopScale=9\r\n[HUD]\r\nGlobalScale=1.0000\r\n"
+               "ShopScale=0.4444\r\nItemShopPrevY=5\r\nChatScale=100\r\n"
+               "[ItemShop]\r\nNativeOffsetX=0.0437\r\n")
+        text, gone = lol_tool._shop_fix_gamecfg(cfg)
+        self.assertEqual(gone, {"ShopScale": "0.4444", "ItemShopPrevY": "5"})
+        self.assertEqual(text, "[General]\r\nShopScale=9\r\n[HUD]\r\nGlobalScale=1.0000\r\n"
+                               "ChatScale=100\r\n[ItemShop]\r\nNativeOffsetX=0.0437\r\n")
+
+    def _host(self, root, phase="Lobby", connected=True):
+        import types as _t
+        logs = []
+        h = _t.SimpleNamespace(_connected=connected, log=logs.append,
+                               _engine=_t.SimpleNamespace(_last_phase=phase),
+                               _lcu=_t.SimpleNamespace(install_dir=root))
+        return h, logs
+
+    def _install(self, td, age=120):
+        cfg = Path(td) / "Config"
+        cfg.mkdir()
+        (cfg / "PersistedSettings.json").write_bytes(
+            json.dumps(self._persisted(), indent=4).replace("\n", "\r\n").encode())
+        (cfg / "game.cfg").write_bytes(b"[HUD]\r\nShopScale=0.4444\r\nChatScale=100\r\n")
+        old = __import__("time").time() - age
+        for f in cfg.iterdir():
+            os.utime(f, (old, old))
+        return cfg
+
+    def test_cleared_only_when_safe(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._install(td)
+            for phase, connected in (("GameStart", True), ("InProgress", True),
+                                     ("EndOfGame", True), ("Lobby", False)):
+                h, logs = self._host(td, phase, connected)
+                self.assertEqual(lol_tool.App._shop_fix_once(h), {}, phase)
+            self.assertIn(b"ShopScale", (cfg / "game.cfg").read_bytes())
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._install(td, age=2)                     # client just wrote it
+            h, logs = self._host(td)
+            self.assertEqual(lol_tool.App._shop_fix_once(h), {})
+
+    def test_clears_both_files_and_says_so(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._install(td)
+            h, logs = self._host(td, "ChampSelect")            # last chance before the game
+            gone = lol_tool.App._shop_fix_once(h)
+            self.assertEqual(gone["ShopScale"], "0.4444")
+            raw = (cfg / "PersistedSettings.json").read_bytes()
+            self.assertIn(b"\r\n", raw)                      # the client's line endings kept
+            d = json.loads(raw)
+            self.assertNotIn("ShopScale", [x["name"] for x in d["files"][0]["sections"][0]["settings"]])
+            self.assertEqual((cfg / "game.cfg").read_bytes(), b"[HUD]\r\nChatScale=100\r\n")
+            self.assertIn("scale 0.4444", logs[-1])
+            for f in cfg.iterdir():                            # nothing changes a second time
+                os.utime(f, (1, 1))
+            self.assertEqual(lol_tool.App._shop_fix_once(h, now=10_000), {})
+            self.assertEqual(sorted(x.name for x in cfg.iterdir()),
+                             ["PersistedSettings.json", "game.cfg"])   # no temp file left
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
@@ -2888,6 +2976,7 @@ if __name__ == "__main__":
         TestDodge,
         TestPickSuggestions,
         TestAutofillMastery,
+        TestShopFix,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

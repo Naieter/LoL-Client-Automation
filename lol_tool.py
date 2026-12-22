@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.30.0"
+APP_VERSION = "1.31.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -211,6 +211,7 @@ DEFAULT_CONFIG = {
     "buildOverlayY":        None,
     "buildOverlayAutoShow": False,     # pop the build overlay up when the game starts
     "goldDiffEnabled": True,   # in game: spent gold vs lane opponents while the key is held
+    "fixShopItemSets": True,   # clear League's saved shop size (cuts off the Item Sets tab)
     "goldDiffKey":     "Tab",  # League's scoreboard key
     "goldDiffBoards":  {},     # "WxH" window → [divider x, first-row top, row height]
     "goldDiffSize":    1.0,    # panel size multiplier
@@ -698,6 +699,60 @@ def _autofill_role_picks(ranked, role_rates, mastery, want=AUTOFILL_WANT,
     return out
 
 
+# ── Shop fix: League's saved shop size cuts off the Item Sets tab ────────────
+# A resized shop is saved as [HUD] ShopScale (+ ItemShopResize*/ItemShopPrev*,
+# remembered at the resolution it was resized at). With those set, the shop's
+# Item Sets tab draws its rows clipped on the left and scrolled to the bottom,
+# and clicks land off target — on every PC, since the values sync to the Riot
+# account. Removing them (League then uses its default shop size) fixed it
+# (2026-12-22). The shop's position ([ItemShop] NativeOffsetX/Y) is left alone.
+SHOP_SIZE_KEYS = ("ShopScale", "ItemShopResizeWidth", "ItemShopResizeHeight",
+                  "ItemShopPrevX", "ItemShopPrevY",
+                  "ItemShopPrevResizeWidth", "ItemShopPrevResizeHeight")
+# Client up, no game running. The client puts the old size back from the
+# account during each game (seen 2026-12-22: ShopScale returned ~20 s after
+# launch, too late for that game), so it is cleared again before every game,
+# right up to champ select.
+SHOP_FIX_PHASES = ("None", "Lobby", "Matchmaking", "ReadyCheck", "ChampSelect")
+
+
+def _shop_fix_persisted(data):
+    """PersistedSettings.json (parsed): drop the shop-size keys from
+    Game.cfg [HUD]. Returns {key: old value} of what was removed."""
+    removed = {}
+    for f in (data or {}).get("files") or []:
+        if str(f.get("name", "")).lower() != "game.cfg":
+            continue
+        for sec in f.get("sections") or []:
+            if sec.get("name") != "HUD":
+                continue
+            keep = []
+            for x in sec.get("settings") or []:
+                if x.get("name") in SHOP_SIZE_KEYS:
+                    removed[x["name"]] = x.get("value")
+                else:
+                    keep.append(x)
+            sec["settings"] = keep
+    return removed
+
+
+def _shop_fix_gamecfg(text):
+    """game.cfg text: drop the shop-size keys from its [HUD] section.
+    Returns (new text, {key: old value})."""
+    out, removed, section = [], {}, ""
+    for line in text.splitlines(keepends=True):
+        st = line.strip()
+        if st.startswith("[") and st.endswith("]"):
+            section = st[1:-1]
+        if section == "HUD" and "=" in st:
+            k, v = st.split("=", 1)
+            if k.strip() in SHOP_SIZE_KEYS:
+                removed[k.strip()] = v.strip()
+                continue
+        out.append(line)
+    return "".join(out), removed
+
+
 # ── DDragon champion data ─────────────────────────────────────────────────────
 class DDragon:
     def __init__(self):
@@ -950,6 +1005,7 @@ class LCU:
     def __init__(self):
         self._sess = None
         self._base = None
+        self.install_dir = None
 
     def connect(self) -> bool:
         lf = self._find_lockfile()
@@ -957,6 +1013,7 @@ class LCU:
             return False
         # lockfile format:  name:pid:port:password:protocol
         parts    = lf.read_text().strip().split(":")
+        self.install_dir = lf.parent          # League's folder (Config\ lives here)
         port     = parts[2]
         password = parts[3]
         self._base = f"https://127.0.0.1:{port}"
@@ -6180,6 +6237,9 @@ class App(tk.Tk):
         # Scouting tab: follow the lobby / game roster and fetch public stats
         threading.Thread(target=self._watch_scouting, daemon=True).start()
 
+        # Keep League's saved shop size cleared so Item Sets aren't cut off
+        threading.Thread(target=self._shop_fix_loop, daemon=True).start()
+
         # In game: spent gold vs lane opponents while the scoreboard key is held
         self._gold_lanes_key, self._gold_lanes = None, {}
         threading.Thread(target=self._watch_gold_diff, daemon=True).start()
@@ -6427,6 +6487,64 @@ class App(tk.Tk):
         except Exception:
             return None
         return None
+
+    # ── Shop fix (see SHOP_SIZE_KEYS) ──────────────────────────────────────────
+    def _shop_fix_loop(self):
+        """Daemon: every 10 s, while the client is up and no game is running,
+        clear League's saved shop size if it's back."""
+        while True:
+            time.sleep(10)
+            try:
+                if self.cfg.get("fixShopItemSets", True):
+                    self._shop_fix_once()
+            except Exception as e:
+                _dbg(f"[shopfix] {e}")
+
+    def _shop_fix_once(self, now=None):
+        """Remove the shop-size keys from PersistedSettings.json and game.cfg.
+        Only while the client runs (with it closed, the next login brings the
+        old values back), only while no game is running (the game reads them
+        at launch), and only when neither file was written in the last 5 s
+        (the client may still be saving). Returns what was removed ({} if
+        nothing)."""
+        if not getattr(self, "_connected", False):
+            return {}
+        if str(getattr(self._engine, "_last_phase", "") or "None") not in SHOP_FIX_PHASES:
+            return {}
+        root = getattr(self._lcu, "install_dir", None)
+        if not root:
+            return {}
+        cfg_dir = Path(root) / "Config"
+        persist, gamecfg = cfg_dir / "PersistedSettings.json", cfg_dir / "game.cfg"
+        now = now or time.time()
+        files = [p for p in (persist, gamecfg) if p.exists()]
+        if not files or any(now - p.stat().st_mtime < 5 for p in files):
+            return {}
+        removed = {}
+        if persist.exists():
+            raw = persist.read_bytes()
+            data = json.loads(raw.decode("utf-8-sig"))
+            gone = _shop_fix_persisted(data)
+            if gone:
+                nl = "\r\n" if b"\r\n" in raw else "\n"
+                text = json.dumps(data, indent=4, ensure_ascii=False).replace("\n", nl)
+                tmp = persist.with_suffix(".json.loltool")
+                tmp.write_bytes(text.encode("utf-8"))
+                os.replace(tmp, persist)
+                removed.update(gone)
+        if gamecfg.exists():
+            text, gone = _shop_fix_gamecfg(gamecfg.read_bytes().decode("utf-8-sig"))
+            if gone:
+                gamecfg.write_bytes(text.encode("utf-8"))
+                for k, v in gone.items():
+                    removed.setdefault(k, v)
+        if removed:
+            scale = removed.get("ShopScale")
+            self.log("Shop fix: cleared League's saved shop size"
+                     + (f" (scale {scale})" if scale else "")
+                     + " so the Item Sets tab isn't cut off. Turn this off in "
+                       "Settings to keep a resized shop.")
+        return removed
 
     def _restore_to_builds(self):
         """On lock-in, switch to the Builds tab. Only raise the window to the
@@ -9766,6 +9884,20 @@ class App(tk.Tk):
               self._reset_build_overlay_pos).pack(anchor="w", pady=(10, 0))
         _hint(s, "In-game it needs Borderless or Windowed mode — exclusive "
                  "Fullscreen hides every overlay.")
+
+        # ── Item Shop ───────────────────────────────────────────────────────────────
+        s = _section('Item Shop')
+        self._shop_fix_var = tk.BooleanVar(
+            value=bool(self.cfg.get("fixShopItemSets", True)))
+        _check(s, "Fix cut-off Item Sets (keep League's shop at its default size)",
+               self._shop_fix_var,
+               lambda: (
+                   self.cfg.__setitem__("fixShopItemSets", self._shop_fix_var.get()),
+                   save_config(self.cfg),
+               )).pack(anchor="w")
+        _hint(s, "A resized shop makes League draw the Item Sets tab cut off and "
+                 "scrolled, with clicks off target. While the client is open (not in "
+                 "a game) this clears the saved shop size; it syncs to your account.")
 
         # ── Gold Difference ─────────────────────────────────────────────────────────
         s = _section('Gold Difference')
