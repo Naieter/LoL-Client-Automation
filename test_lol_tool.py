@@ -2926,6 +2926,44 @@ class TestShopFix(unittest.TestCase):
             h, logs = self._host(td)
             self.assertEqual(lol_tool.App._shop_fix_once(h), {})
 
+    def test_shop_opens_on_item_sets(self):
+        d = self._persisted()
+        self.assertEqual(lol_tool._shop_tab_persisted(d), "")      # added
+        shop = d["files"][0]["sections"][1]["settings"]
+        self.assertEqual(shop[-1], {"name": "CurrentTab", "value": "2"})
+        self.assertIsNone(lol_tool._shop_tab_persisted(d))         # already there
+        shop[-1]["value"] = "0"
+        self.assertEqual(lol_tool._shop_tab_persisted(d), "0")     # Recommended -> Item Sets
+        d = {"files": [{"name": "Game.cfg", "sections": [{"name": "HUD", "settings": []}]}]}
+        lol_tool._shop_tab_persisted(d)
+        self.assertEqual(d["files"][0]["sections"][1],
+                         {"name": "ItemShop", "settings": [{"name": "CurrentTab", "value": "2"}]})
+        f = lol_tool._shop_tab_gamecfg
+        self.assertEqual(f("[ItemShop]\nX=1\nCurrentTab=0\n[Voice]\nCurrentTab=0\n"),
+                         ("[ItemShop]\nX=1\nCurrentTab=2\n[Voice]\nCurrentTab=0\n", "0"))
+        self.assertEqual(f("[ItemShop]\r\nCurrentTab=2\r\n"), ("[ItemShop]\r\nCurrentTab=2\r\n", None))
+        self.assertEqual(f("[ItemShop]\r\nX=1\r\n"), ("[ItemShop]\r\nCurrentTab=2\r\nX=1\r\n", ""))
+        self.assertEqual(f("[HUD]\nA=1"), ("[HUD]\nA=1\n[ItemShop]\nCurrentTab=2\n", ""))
+
+    def test_each_part_can_be_turned_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._install(td)
+            h, logs = self._host(td)
+            h.cfg = {"fixShopItemSets": False, "shopOpenItemSets": True}
+            gone = lol_tool.App._shop_fix_once(h)
+            self.assertEqual(gone, {"CurrentTab": ""})
+            self.assertIn(b"ShopScale=0.4444", (cfg / "game.cfg").read_bytes())
+            self.assertEqual(logs, [])                          # no shop-size message
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._install(td)
+            h, logs = self._host(td)
+            h.cfg = {"fixShopItemSets": True, "shopOpenItemSets": False}
+            gone = lol_tool.App._shop_fix_once(h)
+            self.assertNotIn("CurrentTab", gone)
+            self.assertNotIn(b"CurrentTab", (cfg / "game.cfg").read_bytes())
+            h.cfg = {"fixShopItemSets": False, "shopOpenItemSets": False}
+            self.assertEqual(lol_tool.App._shop_fix_once(h), {})
+
     def test_clears_both_files_and_says_so(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = self._install(td)
@@ -2936,7 +2974,9 @@ class TestShopFix(unittest.TestCase):
             self.assertIn(b"\r\n", raw)                      # the client's line endings kept
             d = json.loads(raw)
             self.assertNotIn("ShopScale", [x["name"] for x in d["files"][0]["sections"][0]["settings"]])
-            self.assertEqual((cfg / "game.cfg").read_bytes(), b"[HUD]\r\nChatScale=100\r\n")
+            self.assertEqual((cfg / "game.cfg").read_bytes(),
+                             b"[HUD]\r\nChatScale=100\r\n[ItemShop]\r\nCurrentTab=2\r\n")
+            self.assertEqual(gone["CurrentTab"], "")                # wasn't set: now Item Sets
             self.assertIn("scale 0.4444", logs[-1])
             for f in cfg.iterdir():                            # nothing changes a second time
                 os.utime(f, (1, 1))

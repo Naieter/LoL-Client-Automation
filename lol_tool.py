@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.31.0"
+APP_VERSION = "1.32.0"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -212,6 +212,7 @@ DEFAULT_CONFIG = {
     "buildOverlayAutoShow": False,     # pop the build overlay up when the game starts
     "goldDiffEnabled": True,   # in game: spent gold vs lane opponents while the key is held
     "fixShopItemSets": True,   # clear League's saved shop size (cuts off the Item Sets tab)
+    "shopOpenItemSets": True,  # open the in-game shop on the Item Sets tab (the tool's set)
     "goldDiffKey":     "Tab",  # League's scoreboard key
     "goldDiffBoards":  {},     # "WxH" window → [divider x, first-row top, row height]
     "goldDiffSize":    1.0,    # panel size multiplier
@@ -734,6 +735,61 @@ def _shop_fix_persisted(data):
                     keep.append(x)
             sec["settings"] = keep
     return removed
+
+
+SHOP_TAB_ITEM_SETS = "2"   # [ItemShop] CurrentTab: 0 Recommended, 1 All Items, 2 Item Sets
+
+
+def _shop_tab_persisted(data, tab=SHOP_TAB_ITEM_SETS):
+    """PersistedSettings.json (parsed): make Game.cfg [ItemShop] CurrentTab
+    `tab` (the shop opens on the tab it was last left on). Returns the old
+    value ("" if it wasn't set) when it changed, else None."""
+    for f in (data or {}).get("files") or []:
+        if str(f.get("name", "")).lower() != "game.cfg":
+            continue
+        secs = f.setdefault("sections", [])
+        sec = next((x for x in secs if x.get("name") == "ItemShop"), None)
+        if sec is None:
+            sec = {"name": "ItemShop", "settings": []}
+            secs.append(sec)
+        sets = sec.setdefault("settings", [])
+        cur = next((x for x in sets if x.get("name") == "CurrentTab"), None)
+        if cur is None:
+            sets.append({"name": "CurrentTab", "value": tab})
+            return ""
+        if str(cur.get("value")) != tab:
+            old = str(cur.get("value"))
+            cur["value"] = tab
+            return old
+        return None
+    return None
+
+
+def _shop_tab_gamecfg(text, tab=SHOP_TAB_ITEM_SETS):
+    """game.cfg text: make [ItemShop] CurrentTab `tab`. Returns (new text,
+    old value or None when unchanged; "" if it wasn't set)."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    section, head = "", None
+    for i, line in enumerate(lines):
+        st = line.strip()
+        if st.startswith("[") and st.endswith("]"):
+            section = st[1:-1]
+            if section == "ItemShop":
+                head = i
+            continue
+        if section == "ItemShop" and st.split("=", 1)[0].strip() == "CurrentTab" and "=" in st:
+            old = st.split("=", 1)[1].strip()
+            if old == tab:
+                return text, None
+            lines[i] = f"CurrentTab={tab}" + (nl if line.endswith(("\n", "\r")) else "")
+            return "".join(lines), old
+    if head is not None:
+        lines.insert(head + 1, f"CurrentTab={tab}{nl}")
+        return "".join(lines), ""
+    if text and not text.endswith(("\n", "\r")):
+        text += nl
+    return text + f"[ItemShop]{nl}CurrentTab={tab}{nl}", ""
 
 
 def _shop_fix_gamecfg(text):
@@ -3597,7 +3653,9 @@ class AutoEngine:
             new_set = {
                 "title": f"op.gg: {label} ({pos_label})",
                 "type": "custom", "map": "any", "mode": "any",
-                "priority": False, "sortrank": 0, "startedFrom": "blank",
+                # first in the list (below) is what the client numbers first;
+                # priority / top sortrank too, for clients that honor them
+                "priority": True, "sortrank": 999999, "startedFrom": "blank",
                 "associatedChampions": [int(champ_id)],
                 "associatedMaps": [12] if aram else [11, 12],
                 "uid": str(_uuid.uuid4()),
@@ -6495,18 +6553,22 @@ class App(tk.Tk):
         while True:
             time.sleep(10)
             try:
-                if self.cfg.get("fixShopItemSets", True):
-                    self._shop_fix_once()
+                self._shop_fix_once()
             except Exception as e:
                 _dbg(f"[shopfix] {e}")
 
     def _shop_fix_once(self, now=None):
-        """Remove the shop-size keys from PersistedSettings.json and game.cfg.
-        Only while the client runs (with it closed, the next login brings the
+        """Remove the shop-size keys from PersistedSettings.json and game.cfg
+        (fixShopItemSets) and set the shop to open on Item Sets
+        (shopOpenItemSets), in one write per file. Only while the client runs (with it closed, the next login brings the
         old values back), only while no game is running (the game reads them
         at launch), and only when neither file was written in the last 5 s
-        (the client may still be saving). Returns what was removed ({} if
-        nothing)."""
+        (the client may still be saving). Returns what changed, {key: old
+        value} ({} if nothing)."""
+        cfg = getattr(self, "cfg", None) or {}
+        fix, tab = cfg.get("fixShopItemSets", True), cfg.get("shopOpenItemSets", True)
+        if not (fix or tab):
+            return {}
         if not getattr(self, "_connected", False):
             return {}
         if str(getattr(self._engine, "_last_phase", "") or "None") not in SHOP_FIX_PHASES:
@@ -6524,7 +6586,10 @@ class App(tk.Tk):
         if persist.exists():
             raw = persist.read_bytes()
             data = json.loads(raw.decode("utf-8-sig"))
-            gone = _shop_fix_persisted(data)
+            gone = _shop_fix_persisted(data) if fix else {}
+            old_tab = _shop_tab_persisted(data) if tab else None
+            if old_tab is not None:
+                gone = dict(gone, CurrentTab=old_tab)
             if gone:
                 nl = "\r\n" if b"\r\n" in raw else "\n"
                 text = json.dumps(data, indent=4, ensure_ascii=False).replace("\n", nl)
@@ -6533,12 +6598,19 @@ class App(tk.Tk):
                 os.replace(tmp, persist)
                 removed.update(gone)
         if gamecfg.exists():
-            text, gone = _shop_fix_gamecfg(gamecfg.read_bytes().decode("utf-8-sig"))
+            text = gamecfg.read_bytes().decode("utf-8-sig")
+            text, gone = _shop_fix_gamecfg(text) if fix else (text, {})
+            if tab:
+                text, old_tab = _shop_tab_gamecfg(text)
+                if old_tab is not None:
+                    gone = dict(gone, CurrentTab=old_tab)
             if gone:
                 gamecfg.write_bytes(text.encode("utf-8"))
                 for k, v in gone.items():
                     removed.setdefault(k, v)
-        if removed:
+        if "CurrentTab" in removed:
+            _dbg(f"[shopfix] shop tab {removed['CurrentTab']!r} -> Item Sets")
+        if any(k in SHOP_SIZE_KEYS for k in removed):
             scale = removed.get("ShopScale")
             self.log("Shop fix: cleared League's saved shop size"
                      + (f" (scale {scale})" if scale else "")
@@ -9898,6 +9970,14 @@ class App(tk.Tk):
         _hint(s, "A resized shop makes League draw the Item Sets tab cut off and "
                  "scrolled, with clicks off target. While the client is open (not in "
                  "a game) this clears the saved shop size; it syncs to your account.")
+        self._shop_tab_var = tk.BooleanVar(
+            value=bool(self.cfg.get("shopOpenItemSets", True)))
+        _check(s, "Open the shop on Item Sets (the op.gg set for your champion)",
+               self._shop_tab_var,
+               lambda: (
+                   self.cfg.__setitem__("shopOpenItemSets", self._shop_tab_var.get()),
+                   save_config(self.cfg),
+               )).pack(anchor="w", pady=(8, 0))
 
         # ── Gold Difference ─────────────────────────────────────────────────────────
         s = _section('Gold Difference')
