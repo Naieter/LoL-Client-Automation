@@ -3291,7 +3291,7 @@ class TestUpdateHighlights(unittest.TestCase):
         self.assertEqual(link, "https://github.com/" + lol_tool.GITHUB_REPO + "/releases")
         shown = {}
         with patch.object(lol_tool, "_ask_update",
-                          lambda root, heading, n, l: shown.update(h=heading, n=n, l=l) or False), \
+                          lambda root, heading, n, l, failed="": shown.update(h=heading, n=n, l=l, f=failed) or False), \
                 patch.object(lol_tool, "_do_update") as upd:
             lol_tool._update_prompt(None, tag, url, print, notes, link)
         upd.assert_not_called()                              # answered No
@@ -3299,9 +3299,87 @@ class TestUpdateHighlights(unittest.TestCase):
         self.assertIn('• Blind pick and custom games', shown["n"])   # features, not fixes
         self.assertNotIn("max pages", shown["n"])
         self.assertEqual(shown["l"], link)
+        self.assertEqual(shown["f"], "")                       # no failed update before
         resp.status_code = 403
         with patch.object(lol_tool.requests, "get", return_value=resp):
             self.assertEqual(lol_tool._fetch_update()[0], 403)
+
+
+@unittest.skipUnless(sys.platform == "win32", "runs the real Windows batch file")
+class TestUpdaterSwap(unittest.TestCase):
+    """The update script, run for real by cmd on dummy files: any file name,
+    any characters in the path, a locked file reported instead of hidden."""
+
+    def _setup(self, td, name="LOL_Client_Tool (1).exe"):
+        home = Path(td) / "Tést – Desktop"           # non-ASCII path
+        data = Path(td) / "data"
+        home.mkdir()
+        data.mkdir()
+        exe, new = home / name, data / "LOL_Client_Tool_new.exe"
+        exe.write_bytes(b"MZ old version")
+        new.write_bytes(b"MZ new version, longer")
+        return exe, new, data / "lol_update_log.txt", data / "update_failed.txt"
+
+    def _run(self, exe, new, log, fail, tries=60):
+        import subprocess
+        done = subprocess.run([sys.executable, "-c", "pass"])   # a pid that has exited
+        dead = 4000000 + (os.getpid() % 1000)
+        bat = log.with_name("lol_update.bat")
+        bat.write_bytes(lol_tool._update_script(
+            exe, new, log, fail, [dead], new.stat().st_size,
+            settle=0, tries=tries, retry_wait=1, launch=False).encode("utf-8"))
+        subprocess.run(["cmd", "/c", str(bat)], timeout=60,
+                       creationflags=0x08000000)
+        return done
+
+    def test_swaps_in_the_new_exe_under_its_own_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe, new, log, fail = self._setup(td)
+            self._run(exe, new, log, fail)
+            self.assertEqual(exe.read_bytes(), b"MZ new version, longer")
+            self.assertFalse(exe.with_name(exe.name + ".bak").exists())
+            self.assertFalse(new.exists())
+            self.assertFalse(fail.exists())
+            self.assertFalse(log.with_name("lol_update.bat").exists())   # deleted itself
+            text = log.read_text("utf-8", "replace")
+            self.assertIn("swap ok", text)
+            self.assertIn("Tést – Desktop", text)                    # path survived
+
+    def test_a_locked_exe_is_reported_and_the_old_one_kept(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe, new, log, fail = self._setup(td)
+            with open(exe, "rb"):                 # held open: rename is refused
+                self._run(exe, new, log, fail, tries=2)
+            self.assertEqual(exe.read_bytes(), b"MZ old version")
+            self.assertTrue(new.exists())
+            self.assertTrue(fail.exists())
+            self.assertIn("swap FAILED", fail.read_text("utf-8", "replace"))
+
+    def test_the_failure_reason_reaches_the_prompt(self):
+        with tempfile.TemporaryDirectory() as td:
+            fail = Path(td) / "update_failed.txt"
+            fail.write_text("=== update started ===\nexe: C:\\x.exe\ntool closed\n"
+                            "The process cannot access the file because it is being used "
+                            "by another process.\nswap retry 1\nswap FAILED - reopening "
+                            "the old version\n", "utf-8")
+            with patch.object(lol_tool, "_update_paths", return_value={"fail": fail}):
+                self.assertTrue(lol_tool._last_update_failure().startswith(
+                    "The process cannot access the file"))
+            with patch.object(lol_tool, "_update_paths",
+                              return_value={"fail": Path(td) / "none.txt"}):
+                self.assertEqual(lol_tool._last_update_failure(), "")
+
+    def test_script_uses_the_real_name_and_waits_for_both_processes(self):
+        exe = Path("C:/Games/My Tool (2).exe")
+        txt = lol_tool._update_script(exe, Path("C:/d/new.exe"), Path("C:/d/l.txt"),
+                                      Path("C:/d/f.txt"), [111, 222], 1234)
+        self.assertIn('ren "%EXE%" "My Tool (2).exe.bak"', txt)
+        self.assertIn('ren "%BAK%" "My Tool (2).exe"', txt)
+        self.assertNotIn("LOL_Client_Tool.exe", txt)
+        self.assertIn(":wait_111", txt)
+        self.assertIn(":wait_222", txt)
+        self.assertIn('"!SZ!"=="1234"', txt)
+        self.assertTrue(txt.startswith("@echo off\r\nchcp 65001"))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3340,6 +3418,7 @@ if __name__ == "__main__":
         TestRunePageRoom,
         TestSingleInstance,
         TestUpdateHighlights,
+        TestUpdaterSwap,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 

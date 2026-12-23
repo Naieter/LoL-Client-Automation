@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.34.2"
+APP_VERSION = "1.34.3"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -427,7 +427,8 @@ def _draw_emblem(cv, size):
     cv.create_polygon(*dia(8), outline=GOLD, fill=TEAL)
 
 
-def _ask_update(root, heading: str, notes: str, link: str) -> bool:
+def _ask_update(root, heading: str, notes: str, link: str,
+                failed: str = "") -> bool:
     """The update dialog, drawn like the tool itself: header with the emblem,
     "What's new" card, a link to the release notes on GitHub, and gold
     buttons. Returns True for Update. (A message box can't hold a link.)"""
@@ -463,6 +464,14 @@ def _ask_update(root, heading: str, notes: str, link: str) -> bool:
     body.pack(fill="both")
     tk.Label(body, text=heading, bg=DARK, fg=TEXT_BRIGHT, font=FONT_TITLE,
              justify="left", anchor="w").pack(anchor="w", pady=(0, 14))
+    if failed:
+        tk.Label(body, text="The last update couldn't replace the program file "
+                            f"({failed}), so the old version reopened. It will try "
+                            "again. If it keeps failing, close OneDrive or your "
+                            "antivirus for a minute, or download the new version "
+                            "from the release notes link.",
+                 bg=DARK, fg=GOLD, font=FONT_SMALL, justify="left", anchor="w",
+                 wraplength=560).pack(anchor="w", pady=(0, 12))
 
     rows = _notes_rows(notes)
     if rows:
@@ -551,13 +560,122 @@ def _ask_update(root, heading: str, notes: str, link: str) -> bool:
 
 def _update_prompt(root, tag: str, dl_url: str, log_fn, notes: str = "",
                    link: str = ""):
+    failed = _last_update_failure()
+    if failed:
+        log_fn(f"[update] The last update couldn't replace the program file "
+               f"({failed}). Log: {_update_paths(Path(sys.executable))['log']}")
     if _ask_update(
         root,
         f"v{tag.lstrip('v')} is available  (you have v{APP_VERSION}).",
-        notes, link,
+        notes, link, failed,
     ):
         threading.Thread(target=_do_update, args=(dl_url, log_fn, root),
                          daemon=True).start()
+
+
+def _update_paths(exe: Path) -> dict:
+    """Where an update keeps its files. The download and the swap script live
+    in the tool's own data folder (never next to the exe: that's often the
+    OneDrive Desktop, which grabs a new 44 MB file to sync it right when it
+    has to be renamed). The log stays there after the update, for diagnosis."""
+    d = CONFIG_DIR / "update"
+    return {"dir": d,
+            "new": d / "LOL_Client_Tool_new.exe",
+            "bat": d / "lol_update.bat",
+            "log": CONFIG_DIR / "lol_update_log.txt",
+            "fail": CONFIG_DIR / "update_failed.txt",
+            "bak": exe.with_name(exe.name + ".bak")}
+
+
+def _update_script(exe: Path, new: Path, log: Path, fail: Path, pids, size: int,
+                   settle: int = 5, tries: int = 60, retry_wait: int = 2,
+                   launch: bool = True) -> str:
+    """The batch file that swaps in the new exe once this copy has exited.
+    - Uses the exe's real file name (it may not be LOL_Client_Tool.exe).
+    - UTF-8 with code page 65001, so any character in the path works.
+    - Waits for every pid given (the onefile exe runs as two processes).
+    - Renames the old exe to .bak, copies the new one in, checks its size,
+      and puts the old one back if anything fails; retries for ~2 minutes.
+    - A swap that never succeeds leaves `fail` (a copy of the log) so the
+      tool can say so, then reopens the old version.
+    Delays use `ping`: `timeout` needs a console and fails silently here."""
+    name = exe.name
+    L = ["@echo off",
+         "chcp 65001 >nul",
+         "setlocal enableextensions enabledelayedexpansion",
+         f'set "EXE={exe}"',
+         f'set "NEW={new}"',
+         f'set "BAK={exe.with_name(name + ".bak")}"',
+         f'set "LOG={log}"',
+         f'set "FAIL={fail}"',
+         'echo === update started %date% %time% === > "%LOG%"',
+         'echo exe: %EXE% >> "%LOG%"']
+    for pid in pids:
+        L += ["set /a waited=0",
+              f":wait_{pid}",
+              f'tasklist /fi "PID eq {pid}" 2>nul | find " {pid} " >nul',
+              "if not errorlevel 1 if !waited! lss 60 (",
+              "  set /a waited+=1",
+              "  ping -n 2 127.0.0.1 >nul",
+              f"  goto wait_{pid}",
+              ")"]
+    L += ['echo tool closed >> "%LOG%"',
+          f"ping -n {int(settle) + 1} 127.0.0.1 >nul",
+          "set /a tries=0",
+          ":swap",
+          'del /f "%BAK%" 2>nul',
+          f'ren "%EXE%" "{name}.bak" 2>>"%LOG%"',
+          'if not exist "%EXE%" (',
+          '  copy /y /b "%NEW%" "%EXE%" >nul 2>>"%LOG%"',
+          '  set "SZ=0"',
+          '  for %%A in ("%EXE%") do set "SZ=%%~zA"',
+          f'  if "!SZ!"=="{int(size)}" (',
+          '    echo swap ok >> "%LOG%"',
+          '    del /f "%NEW%" 2>nul',
+          '    del /f "%BAK%" 2>nul',
+          '    del /f "%FAIL%" 2>nul',
+          '    goto launch',
+          '  )',
+          '  echo copy failed, size !SZ! >> "%LOG%"',
+          '  del /f "%EXE%" 2>nul',
+          f'  ren "%BAK%" "{name}" 2>>"%LOG%"',
+          ')',
+          "set /a tries+=1",
+          'echo swap retry !tries! >> "%LOG%"',
+          f"if !tries! lss {int(tries)} (",
+          f"  ping -n {int(retry_wait) + 1} 127.0.0.1 >nul",
+          "  goto swap",
+          ")",
+          'echo swap FAILED - reopening the old version >> "%LOG%"',
+          'copy /y "%LOG%" "%FAIL%" >nul',
+          ":launch",
+          "ping -n 2 127.0.0.1 >nul",
+          'echo launching >> "%LOG%"']
+    # Relaunch via explorer so the new GUI process gets a clean interactive
+    # context (like a double-click); `start` from a windowless cmd gave the
+    # onefile a broken context and it failed to load its bundled python DLL.
+    if launch:
+        L.append('explorer.exe "%EXE%"')
+    L += ['echo done >> "%LOG%"',
+          'del "%~f0"']
+    return "\r\n".join(L) + "\r\n"
+
+
+def _last_update_failure() -> str:
+    """If the last update couldn't replace the exe, a short reason (the
+    log's last error lines), else ""."""
+    try:
+        f = _update_paths(Path(sys.executable))["fail"]
+        if not f.exists():
+            return ""
+        lines = [ln.strip() for ln in f.read_text("utf-8", "replace").splitlines()
+                 if ln.strip() and not ln.startswith(("echo", "==="))
+                 and "swap retry" not in ln]
+        why = [ln for ln in lines if ln not in ("tool closed", "launching", "done")
+               and not ln.startswith(("exe:", "swap FAILED"))]
+        return (why[-1] if why else "the file stayed locked")[:160]
+    except Exception:
+        return ""
 
 
 def _do_update(dl_url: str, log_fn, root):
@@ -565,9 +683,10 @@ def _do_update(dl_url: str, log_fn, root):
         log_fn("[update] Auto-update only works in the packaged exe.")
         return
     exe = Path(sys.executable)
-    tmp = exe.with_name("LOL_Client_Tool_update.exe")
-    bat = exe.with_name("lol_update.bat")
+    P = _update_paths(exe)
+    tmp, bat = P["new"], P["bat"]
     try:
+        P["dir"].mkdir(parents=True, exist_ok=True)
         log_fn("[update] Downloading new version…")
         resp = requests.get(dl_url, stream=True, timeout=120)
         resp.raise_for_status()
@@ -579,70 +698,29 @@ def _do_update(dl_url: str, log_fn, root):
                 done += len(chunk)
                 if total:
                     log_fn(f"[update] Downloading… {done * 100 // total}%")
-        # Guard against a truncated download swapping in a corrupt exe.
+        # Guard against a truncated or wrong download swapping in a broken exe.
         if total and done != total:
             log_fn(f"[update] Download incomplete ({done}/{total} bytes) — aborting.")
             tmp.unlink(missing_ok=True)
             return
+        with open(tmp, "rb") as f:
+            if f.read(2) != b"MZ":
+                log_fn("[update] The download isn't a Windows program — aborting.")
+                tmp.unlink(missing_ok=True)
+                return
+        size = tmp.stat().st_size
+        # The onefile exe runs as two processes (a small launcher and the
+        # program); the exe stays locked until both have exited.
+        pids = [os.getpid()]
+        try:
+            par = psutil.Process(os.getpid()).parent()
+            if par and Path(par.exe()).resolve() == exe.resolve():
+                pids.append(par.pid)
+        except Exception:
+            pass
+        bat.write_bytes(_update_script(exe, tmp, P["log"], P["fail"], pids,
+                                       size).encode("utf-8"))
         log_fn("[update] Download complete — restarting LOL Client Tool…")
-        pid = os.getpid()
-        log = exe.with_name("lol_update_log.txt")
-        # The batch waits for THIS process to fully exit (so the exe lock is
-        # released), then swaps the file with retries and relaunches.
-        # NOTE: use `ping` for delays, not `timeout` — `timeout` needs a console
-        # and fails silently in a windowless/detached process, which previously
-        # broke the swap. enabledelayedexpansion makes the retry counter work.
-        bak = Path(str(exe) + ".bak")
-        bat.write_text(
-            "@echo off\r\n"
-            "setlocal enableextensions enabledelayedexpansion\r\n"
-            f'set "EXE={exe}"\r\n'
-            f'set "NEW={tmp}"\r\n'
-            f'set "BAK={bak}"\r\n'
-            f'set "LOG={log}"\r\n'
-            'echo === update started === > "%LOG%"\r\n'
-            ":waitexit\r\n"
-            f'tasklist /fi "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
-            "if not errorlevel 1 (\r\n"
-            "  ping -n 2 127.0.0.1 >nul\r\n"
-            "  goto waitexit\r\n"
-            ")\r\n"
-            'echo process exited >> "%LOG%"\r\n'
-            # Wait longer for Windows to fully release the exe after process exit
-            "ping -n 6 127.0.0.1 >nul\r\n"
-            "set /a tries=0\r\n"
-            # Rename-based swap: rename old→.bak, then rename new→old.
-            # Avoids overwriting a locked file; renames within the same dir are atomic.
-            ":swap\r\n"
-            'del /f "%BAK%" 2>nul\r\n'
-            'ren "%EXE%" "LOL_Client_Tool.exe.bak" 2>>"%LOG%"\r\n'
-            'if not exist "%EXE%" (\r\n'
-            '  ren "%NEW%" "LOL_Client_Tool.exe" 2>>"%LOG%"\r\n'
-            '  if exist "%EXE%" (\r\n'
-            '    echo swap ok >> "%LOG%"\r\n'
-            '    del /f "%BAK%" 2>nul\r\n'
-            '    goto launch\r\n'
-            '  )\r\n'
-            '  ren "%BAK%" "LOL_Client_Tool.exe" 2>nul\r\n'
-            ')\r\n'
-            "set /a tries+=1\r\n"
-            '  echo swap retry !tries! >> "%LOG%"\r\n'
-            "if !tries! lss 30 (\r\n"
-            "  ping -n 2 127.0.0.1 >nul\r\n"
-            "  goto swap\r\n"
-            ")\r\n"
-            ":launch\r\n"
-            "ping -n 2 127.0.0.1 >nul\r\n"
-            'echo launching new version >> "%LOG%"\r\n'
-            # Relaunch via explorer so the new GUI process gets a clean interactive
-            # context (exactly like a double-click). Launching with `start` from a
-            # windowless cmd gave the onefile a broken context and failed to load
-            # its bundled python DLL.
-            'explorer.exe "%EXE%"\r\n'
-            'echo done >> "%LOG%"\r\n'
-            'del "%~f0"\r\n',
-            encoding="ascii",
-        )
         import subprocess as _sp
         # CREATE_NO_WINDOW keeps a (hidden) console so console tools behave, with
         # no visible window. Not DETACHED_PROCESS (that removes the console).
@@ -11696,12 +11774,22 @@ if __name__ == "__main__":
         sys.exit(0)
 
     if getattr(sys, "frozen", False):
+        _exe = Path(sys.executable)
         for _f in (
-            Path(sys.executable).with_name("LOL_Client_Tool_update.exe"),
-            Path(str(sys.executable) + ".bak"),
+            _exe.with_name("LOL_Client_Tool_update.exe"),   # pre-1.34.3 updater
+            _exe.with_name("lol_update.bat"),
+            _exe.with_name(_exe.name + ".bak"),
+            _update_paths(_exe)["new"],
         ):
             try: _f.unlink()
             except Exception: pass
+        # A failure note older than this exe is stale (installed since).
+        try:
+            _fail = _update_paths(_exe)["fail"]
+            if _fail.exists() and _exe.stat().st_mtime > _fail.stat().st_mtime:
+                _fail.unlink()
+        except Exception:
+            pass
 
     app = App()
     app.mainloop()
