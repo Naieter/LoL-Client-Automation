@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.33.0"
+APP_VERSION = "1.34.1"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -277,33 +277,156 @@ def _client_asset_url(assets: list):
     return None
 
 
+_GENERIC_HEADS = {"the problem", "the fix", "the cause", "why", "how it works",
+                  "what changed", "changes", "details", "notes", "fixes"}
+
+
+def _release_highlights(rel: dict, max_points: int = 4):
+    """A GitHub release → (title, [highlights]). The title is the release
+    name without its "vX.Y.Z —" prefix (else the body's opening bold line);
+    highlights are the body's bold section headings, or its first bullets
+    when it has fewer than two headings."""
+    name = (rel.get("name") or "").strip()
+    title = _re.sub(r"^v?\d+(?:\.\d+)*\s*[—–-]?\s*", "", name).strip()
+    body = (rel.get("body") or "").replace("\r\n", "\n").strip()
+    lines = [ln.strip() for ln in body.split("\n") if ln.strip()]
+    heads = [m.group(1).strip() for ln in lines
+             for m in [_re.fullmatch(r"\*\*(.+?)\*\*:?", ln)] if m]
+    if lines and heads and lines[0] == f"**{heads[0]}**":
+        first = heads.pop(0)                    # the body's headline
+        title = title or first
+    # Headings like "The problem" / "The fix" say nothing on their own.
+    heads = [h for h in heads if h.lower().rstrip(":") not in _GENERIC_HEADS]
+    if len(heads) >= 2:
+        points = heads
+    else:
+        points = []
+        for ln in lines:
+            if ln.startswith(("- ", "* ", "• ")):
+                txt = _re.sub(r"\*\*|`", "", ln[2:]).strip()
+                points.append(txt if len(txt) <= 90 else txt[:87].rstrip() + "…")
+        points = points[:2]                     # full sentences: keep it short
+    return title, points[:max_points]
+
+
+def _update_summary(releases: list, current: str = None, max_releases: int = 4):
+    """Releases newer than `current` (default: this version; newest first, no
+    drafts or pre-releases) and the "What's new" text for the update prompt."""
+    current = current or APP_VERSION
+    newer = sorted(
+        (r for r in releases or []
+         if _ver(r.get("tag_name", "")) > _ver(current)
+         and not r.get("draft") and not r.get("prerelease")),
+        key=lambda r: _ver(r.get("tag_name", "")), reverse=True)
+    out = []
+    for r in newer[:max_releases]:
+        title, points = _release_highlights(r)
+        v = r.get("tag_name", "").lstrip("v")
+        out.append(f"v{v} — {title}" if title else f"v{v}")
+        out += [f"    • {pt}" for pt in points]
+    if len(newer) > max_releases:
+        n = len(newer) - max_releases
+        out.append(f"…and {n} older update{'s' if n != 1 else ''}.")
+    return newer, "\n".join(out)
+
+
+def _notes_url(newer: list) -> str:
+    """Release notes on GitHub: the release's own page when there's one new
+    version, the releases list when you'd skip several."""
+    if len(newer) == 1 and newer[0].get("html_url"):
+        return newer[0]["html_url"]
+    return f"https://github.com/{GITHUB_REPO}/releases"
+
+
+def _fetch_update(timeout: float = 10):
+    """Ask GitHub for releases newer than this one. Returns (HTTP status,
+    tag, exe url, "What's new" text, release-notes link); tag is "" when up
+    to date."""
+    r = requests.get(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases",
+        params={"per_page": 30}, timeout=timeout,
+        headers={"Accept": "application/vnd.github+json"},
+    )
+    if r.status_code != 200:
+        return r.status_code, "", None, "", ""
+    newer, notes = _update_summary(r.json())
+    link = _notes_url(newer) if newer else ""
+    for rel in newer:                           # newest one that has the exe
+        url = _client_asset_url(rel.get("assets", []))
+        if url:
+            return 200, rel.get("tag_name", ""), url, notes, link
+    return 200, (newer[0].get("tag_name", "") if newer else ""), None, notes, link
+
+
 def _update_check(root, log_fn):
     try:
-        r = requests.get(
-            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-            timeout=10, headers={"Accept": "application/vnd.github+json"},
-        )
-        if r.status_code != 200:
+        status, tag, dl_url, notes, link = _fetch_update()
+        if status != 200 or not tag or not dl_url:
             return
-        data = r.json()
-        tag = data.get("tag_name", "")
-        if _ver(tag) <= _ver(APP_VERSION):
-            return
-        dl_url = _client_asset_url(data.get("assets", []))
-        if not dl_url:
-            return
-        root.after(0, lambda: _update_prompt(root, tag, dl_url, log_fn))
+        root.after(0, lambda: _update_prompt(root, tag, dl_url, log_fn, notes, link))
     except Exception:
         pass
 
 
-def _update_prompt(root, tag: str, dl_url: str, log_fn):
-    import tkinter.messagebox as _mb
-    if _mb.askyesno(
-        "Update Available",
-        f"v{tag.lstrip('v')} is available  (you have v{APP_VERSION}).\n\n"
-        "Download and restart now?",
-        parent=root,
+def _ask_update(root, heading: str, notes: str, link: str) -> bool:
+    """The update dialog: what's new, a clickable link to the release notes
+    on GitHub, and Yes / No. Returns True for Yes. (A message box can't hold
+    a link.)"""
+    import webbrowser
+    win = tk.Toplevel(root)
+    win.title("Update Available")
+    win.configure(bg=DARK)
+    win.resizable(False, False)
+    try:
+        win.transient(root)
+    except Exception:
+        pass
+    answer = {"yes": False}
+    body = tk.Frame(win, bg=DARK, padx=18, pady=14)
+    body.pack(fill="both")
+    tk.Label(body, text=heading, bg=DARK, fg=TEXT_BRIGHT, font=FONT_TITLE,
+             justify="left", anchor="w").pack(anchor="w")
+    if notes:
+        tk.Label(body, text="What's new:", bg=DARK, fg=GOLD, font=FONT_BTN,
+                 anchor="w").pack(anchor="w", pady=(10, 2))
+        tk.Label(body, text=notes, bg=DARK, fg=TEXT, font=FONT_LABEL,
+                 justify="left", anchor="w", wraplength=560).pack(anchor="w")
+    if link:
+        a = tk.Label(body, text="Release notes on GitHub", bg=DARK, fg=TEAL,
+                     font=FONT_LABEL + ("underline",), cursor="hand2", anchor="w")
+        a.pack(anchor="w", pady=(10, 0))
+        a.bind("<Button-1>", lambda _e: webbrowser.open(link))
+    tk.Label(body, text="Download and restart now?", bg=DARK, fg=TEXT,
+             font=FONT_LABEL, anchor="w").pack(anchor="w", pady=(12, 0))
+    row = tk.Frame(body, bg=DARK)
+    row.pack(anchor="e", pady=(12, 0))
+
+    def _close(yes):
+        answer["yes"] = yes
+        win.destroy()
+    tk.Button(row, text="Yes", width=9, command=lambda: _close(True),
+              bg=GOLD, fg=DARKER, activebackground=BRIGHT_GOLD, relief="flat",
+              font=FONT_BTN).pack(side="left", padx=(0, 8))
+    tk.Button(row, text="No", width=9, command=lambda: _close(False),
+              bg=PANEL, fg=TEXT, activebackground=NAV_ACTIVE, relief="flat",
+              font=FONT_BTN).pack(side="left")
+    win.protocol("WM_DELETE_WINDOW", lambda: _close(False))
+    win.bind("<Escape>", lambda _e: _close(False))
+    win.bind("<Return>", lambda _e: _close(True))
+    try:
+        win.grab_set()
+    except Exception:
+        pass
+    win.wait_window()
+    return answer["yes"]
+
+
+def _update_prompt(root, tag: str, dl_url: str, log_fn, notes: str = "",
+                   link: str = ""):
+    if _ask_update(
+        root,
+        f"v{tag.lstrip('v')} is available  (you have v{APP_VERSION}).",
+        notes, link,
     ):
         threading.Thread(target=_do_update, args=(dl_url, log_fn, root),
                          daemon=True).start()
@@ -6270,6 +6393,78 @@ class BuildOverlay:
         self._bind_drag(self._body)
 
 
+# ── One copy at a time ─────────────────────────────────────────────────────────
+# The first copy holds a named mutex for its whole life. A second launch never
+# runs: it signals the first copy's "show" event (a double-click brings the
+# running window up) and exits; a --startup launch exits silently (no pop-up
+# while you play).
+INSTANCE_MUTEX = "Global\\LOL_Client_Tool"
+INSTANCE_SHOW_EVENT = "Local\\LOL_Client_Tool_show"
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = wintypes.HANDLE
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k.CreateEventW.restype = wintypes.HANDLE
+    k.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL,
+                               wintypes.LPCWSTR]
+    k.OpenEventW.restype = wintypes.HANDLE
+    k.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k.SetEvent.argtypes = [wintypes.HANDLE]
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k, ctypes
+
+
+def _claim_single_instance(name=INSTANCE_MUTEX):
+    """Take the one-copy mutex. Returns its handle (keep it for the life of
+    the process) if this is the only copy, None if another copy holds it —
+    ERROR_ALREADY_EXISTS (183), or ERROR_ACCESS_DENIED (5) when the other copy
+    runs as administrator and this one doesn't."""
+    k, ctypes = _kernel32()
+    h = k.CreateMutexW(None, False, name)
+    err = ctypes.get_last_error()
+    if h and err != 183:
+        return h
+    if h:
+        k.CloseHandle(h)
+    return None
+
+
+def _signal_running_copy(name=INSTANCE_SHOW_EVENT):
+    """Ask the running copy to show its window. True if it got the signal."""
+    k, _ = _kernel32()
+    h = k.OpenEventW(0x0002, False, name)          # EVENT_MODIFY_STATE
+    if not h:
+        return False
+    try:
+        return bool(k.SetEvent(h))
+    finally:
+        k.CloseHandle(h)
+
+
+def _listen_for_show(on_show, name=INSTANCE_SHOW_EVENT, stop=None):
+    """Daemon body: call on_show() each time a second launch signals. `stop`
+    (a threading.Event) ends the loop — for tests."""
+    k, _ = _kernel32()
+    h = k.CreateEventW(None, False, False, name)   # auto-reset
+    if not h:
+        return
+    try:
+        while not (stop and stop.is_set()):
+            if k.WaitForSingleObject(h, 500) == 0:
+                try:
+                    on_show()
+                except Exception:
+                    pass
+    finally:
+        k.CloseHandle(h)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -6403,6 +6598,12 @@ class App(tk.Tk):
 
         # Keep League's saved shop size cleared so Item Sets aren't cut off
         threading.Thread(target=self._shop_fix_loop, daemon=True).start()
+        # A second launch (double-click while this copy sits in the tray)
+        # brings this window up instead of starting another copy.
+        threading.Thread(
+            target=_listen_for_show,
+            args=(lambda: self.after(0, self._show_window),),
+            daemon=True).start()
 
         # In game: spent gold vs lane opponents while the scoreboard key is held
         self._gold_lanes_key, self._gold_lanes = None, {}
@@ -10926,31 +11127,26 @@ class App(tk.Tk):
 
         def _do():
             try:
-                r = requests.get(
-                    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-                    timeout=10, headers={"Accept": "application/vnd.github+json"},
-                )
-                if r.status_code != 200:
-                    self.log(f"Update check failed: HTTP {r.status_code}")
+                status, tag, dl_url, notes, link = _fetch_update()
+                if status != 200:
+                    self.log(f"Update check failed: HTTP {status}")
                     self.after(0, lambda: _mb.showwarning(
                         "Update check failed",
-                        f"Could not reach GitHub (HTTP {r.status_code}).",
+                        f"Could not reach GitHub (HTTP {status}).",
                         parent=self))
                     return
-                data = r.json()
-                tag  = data.get("tag_name", "")
-                if _ver(tag) <= _ver(APP_VERSION):
+                if not tag:
                     self.log(f"You're on the latest version (v{APP_VERSION}).")
                     self.after(0, lambda: _mb.showinfo(
                         "Up to date",
                         f"You're running the latest version (v{APP_VERSION}).",
                         parent=self))
                     return
-                dl_url = _client_asset_url(data.get("assets", []))
                 if not dl_url:
                     self.log("A newer release exists but has no .exe asset.")
                     return
-                self.after(0, lambda: _update_prompt(self, tag, dl_url, self.log))
+                self.after(0, lambda: _update_prompt(self, tag, dl_url, self.log,
+                                                     notes, link))
             except Exception as e:
                 self.log(f"Update check error: {e}")
                 self.after(0, lambda e=e: _mb.showwarning(
@@ -11355,16 +11551,17 @@ class App(tk.Tk):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    # Prevent multiple instances (including different versions) from running
-    # simultaneously. CreateMutexW returns ERROR_ALREADY_EXISTS (183) when
-    # another instance already holds the mutex.
-    import ctypes as _ct
-    _mutex = _ct.windll.kernel32.CreateMutexW(None, False, "Global\\LOL_Client_Tool")
-    if _ct.windll.kernel32.GetLastError() == 183:
+    # Never two copies (any version): see _claim_single_instance.
+    _mutex = _claim_single_instance()
+    if not _mutex:
+        if "--startup" in sys.argv or _signal_running_copy():
+            sys.exit(0)            # at login: silent; double-click: window shown
+        # The running copy is an older version (no show signal) or runs as
+        # administrator: say so.
         _r = tk.Tk(); _r.withdraw()
-        tk.messagebox.showerror(
+        tk.messagebox.showinfo(
             "Already Running",
-            "LOL Client Tool is already running.\n\nClose the existing instance first.",
+            "LOL Client Tool is already running — open it from the tray icon.",
             parent=_r,
         )
         _r.destroy()

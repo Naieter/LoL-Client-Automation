@@ -5,7 +5,7 @@ Covers: config I/O, DDragon lookup, AutoEngine._best() pick logic,
         op.gg game modes + ARAM payload parsing, build-overlay helpers.
 """
 
-import sys, os, json, tempfile, unittest, types
+import sys, os, json, tempfile, threading, time, unittest, types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -3139,6 +3139,125 @@ class TestRunePageRoom(unittest.TestCase):
         self.assertEqual(len(c.pages), 5)
 
 
+class TestSingleInstance(unittest.TestCase):
+    """Never two copies: the second launch shows the first one's window."""
+
+    def _names(self):
+        u = f"{os.getpid()}_{time.monotonic_ns()}"
+        return "Local\\LOL_Client_Tool_test_" + u, "Local\\LOL_Client_Tool_show_test_" + u
+
+    def test_second_copy_is_refused_until_the_first_exits(self):
+        mutex, _ = self._names()
+        k, _ct = lol_tool._kernel32()
+        first = lol_tool._claim_single_instance(mutex)
+        self.assertTrue(first)
+        self.assertIsNone(lol_tool._claim_single_instance(mutex))
+        self.assertIsNone(lol_tool._claim_single_instance(mutex))
+        k.CloseHandle(first)                    # the first copy quits
+        again = lol_tool._claim_single_instance(mutex)
+        self.assertTrue(again)
+        k.CloseHandle(again)
+
+    def test_second_launch_brings_up_the_running_window(self):
+        _, show = self._names()
+        self.assertFalse(lol_tool._signal_running_copy(show))   # nobody listening
+        shown, stop = [], threading.Event()
+        th = threading.Thread(target=lol_tool._listen_for_show,
+                              args=(lambda: shown.append(1), show, stop), daemon=True)
+        th.start()
+        deadline = time.time() + 3
+        while not lol_tool._signal_running_copy(show) and time.time() < deadline:
+            time.sleep(0.05)                    # listener still creating its event
+        while not shown and time.time() < deadline:
+            time.sleep(0.05)
+        stop.set()
+        th.join(2)
+        self.assertEqual(shown, [1])
+
+    def test_entry_point_never_starts_a_second_copy(self):
+        src = open(lol_tool.__file__, encoding="utf-8").read()
+        entry = src[src.index('if __name__ == "__main__":'):]
+        self.assertIn("_claim_single_instance()", entry)
+        self.assertLess(entry.index("_claim_single_instance()"), entry.index("App()"))
+        self.assertIn('"--startup" in sys.argv or _signal_running_copy()', entry)
+
+
+class TestUpdateHighlights(unittest.TestCase):
+    """The update prompt lists what's new in every version you'd skip."""
+
+    def rel(self, tag, name, body, exe=True, **kw):
+        assets = [{"name": "LOL_Client_Tool.exe", "browser_download_url": f"u/{tag}"}] if exe else []
+        return dict({"tag_name": tag, "name": name, "body": body, "assets": assets}, **kw)
+
+    B133 = ("**Rune pages import when your pages are full**\r\n\r\n"
+            "**\"max pages reached\" fixed**\r\n- The tool rewrites its own page.\r\n\r\n"
+            "**Blind pick and custom games**\r\n- A role is picked.\r\n\r\n"
+            "Existing config carries over.")
+    B131 = ("**Fix: Item Sets are no longer cut off**\n\n**The problem**\n"
+            "- Rows were cut off on the left.\n\n**The fix**\n- The tool clears the "
+            "saved shop size before every game, so League draws the shop at its default size again.\n"
+            "- Your shop position is kept.\n")
+
+    def test_headline_and_section_headings(self):
+        title, pts = lol_tool._release_highlights(
+            self.rel("v1.33.0", "v1.33.0 — Rune pages import when full", self.B133))
+        self.assertEqual(title, "Rune pages import when full")
+        self.assertEqual(pts, ['"max pages reached" fixed', "Blind pick and custom games"])
+
+    def test_generic_headings_fall_back_to_two_bullets(self):
+        title, pts = lol_tool._release_highlights(self.rel("v1.31.0", "", self.B131))
+        self.assertEqual(title, "Fix: Item Sets are no longer cut off")   # from the body
+        self.assertEqual(len(pts), 2)
+        self.assertEqual(pts[0], "Rows were cut off on the left.")
+        self.assertTrue(pts[1].endswith("…") and len(pts[1]) <= 90)
+
+    def test_release_notes_link(self):
+        one = [self.rel("v1.34.1", "v1.34.1 — x", "", html_url="https://h/v1.34.1")]
+        self.assertEqual(lol_tool._notes_url(one), "https://h/v1.34.1")
+        self.assertTrue(lol_tool._notes_url(one + one).endswith("/releases"))
+
+    def test_every_skipped_version_newest_first(self):
+        rels = [self.rel("v1.31.0", "v1.31.0 — Shop fix", self.B131),
+                self.rel("v1.33.0", "v1.33.0 — Rune pages", self.B133),
+                self.rel("v1.34.0", "v1.34.0 — Draft", "", draft=True),
+                self.rel("v1.32.0", "v1.32.0 — Item Sets tab", "- Opens on Item Sets."),
+                self.rel("v1.30.0", "v1.30.0 — Old", "- old")]
+        newer, notes = lol_tool._update_summary(rels, "1.30.0")
+        self.assertEqual([r["tag_name"] for r in newer], ["v1.33.0", "v1.32.0", "v1.31.0"])
+        lines = notes.split("\n")
+        self.assertEqual(lines[0], "v1.33.0 — Rune pages")
+        self.assertIn("    • Opens on Item Sets.", lines)
+        self.assertNotIn("Old", notes)
+        self.assertNotIn("Draft", notes)
+        _, notes = lol_tool._update_summary(rels, "1.30.0", max_releases=2)
+        self.assertTrue(notes.endswith("…and 1 older update."))
+        self.assertEqual(lol_tool._update_summary(rels, "1.33.0"), ([], ""))
+
+    def test_fetch_finds_the_newest_exe_and_the_prompt_shows_it(self):
+        rels = [self.rel("v1.34.0", "v1.34.0 — No exe yet", "- x", exe=False),
+                self.rel("v1.33.0", "v1.33.0 — Rune pages", self.B133)]
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = rels
+        with patch.object(lol_tool, "APP_VERSION", "1.32.0"), \
+                patch.object(lol_tool.requests, "get", return_value=resp):
+            status, tag, url, notes, link = lol_tool._fetch_update()
+        self.assertEqual((status, tag, url), (200, "v1.33.0", "u/v1.33.0"))
+        self.assertIn("v1.34.0 — No exe yet", notes)
+        self.assertEqual(link, "https://github.com/" + lol_tool.GITHUB_REPO + "/releases")
+        shown = {}
+        with patch.object(lol_tool, "_ask_update",
+                          lambda root, heading, n, l: shown.update(h=heading, n=n, l=l) or False), \
+                patch.object(lol_tool, "_do_update") as upd:
+            lol_tool._update_prompt(None, tag, url, print, notes, link)
+        upd.assert_not_called()                              # answered No
+        self.assertIn("v1.33.0 is available", shown["h"])
+        self.assertIn('• "max pages reached" fixed', shown["n"])
+        self.assertEqual(shown["l"], link)
+        resp.status_code = 403
+        with patch.object(lol_tool.requests, "get", return_value=resp):
+            self.assertEqual(lol_tool._fetch_update()[0], 403)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     loader = unittest.TestLoader()
@@ -3173,6 +3292,8 @@ if __name__ == "__main__":
         TestShopFix,
         TestBlindPickRole,
         TestRunePageRoom,
+        TestSingleInstance,
+        TestUpdateHighlights,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 
