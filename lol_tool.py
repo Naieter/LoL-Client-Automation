@@ -85,7 +85,7 @@ def _delayed_play(path: str, cancel: threading.Event,
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 APP_NAME    = "LOL Client Tool  –  Role-Based Pick"
-APP_VERSION = "1.34.1"
+APP_VERSION = "1.34.2"
 GITHUB_REPO = "Naieter/LoL-Client-Automation"
 CONFIG_DIR  = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LOL_Client_TOOL"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -309,6 +309,16 @@ def _release_highlights(rel: dict, max_points: int = 4):
     return title, points[:max_points]
 
 
+_FIX_WORDS = _re.compile(
+    r"\b(fix|fixed|fixes|bug|bugs|bugfix|crash\w*|errors?|broken|"
+    r"cut[- ]off|no longer fails?)\b", _re.I)
+
+
+def _is_fix(text: str) -> bool:
+    """Does this release title / highlight describe a fix, not a feature?"""
+    return bool(_FIX_WORDS.search(text or ""))
+
+
 def _update_summary(releases: list, current: str = None, max_releases: int = 4):
     """Releases newer than `current` (default: this version; newest first, no
     drafts or pre-releases) and the "What's new" text for the update prompt."""
@@ -318,15 +328,35 @@ def _update_summary(releases: list, current: str = None, max_releases: int = 4):
          if _ver(r.get("tag_name", "")) > _ver(current)
          and not r.get("draft") and not r.get("prerelease")),
         key=lambda r: _ver(r.get("tag_name", "")), reverse=True)
-    out = []
-    for r in newer[:max_releases]:
+    # New features are what people want to read about: when any update brings
+    # one, fix-only releases and fix items are left out (one "Plus fixes" line
+    # says so). Fixes are listed only when there is nothing new to show.
+    entries = []
+    for r in newer:
         title, points = _release_highlights(r)
-        v = r.get("tag_name", "").lstrip("v")
+        feats = [pt for pt in points if not _is_fix(pt)]
+        is_feature = not _is_fix(title) and (feats or not points)
+        entries.append((r.get("tag_name", "").lstrip("v"), title, points,
+                        feats, is_feature))
+    have_features = any(e[4] for e in entries)
+    shown, hid_fixes = [], False
+    for v, title, points, feats, is_feature in entries:
+        if have_features:
+            if not is_feature:
+                hid_fixes = True
+                continue
+            hid_fixes = hid_fixes or len(feats) < len(points)
+            points = feats
+        shown.append((v, title, points))
+    out = []
+    for v, title, points in shown[:max_releases]:
         out.append(f"v{v} — {title}" if title else f"v{v}")
         out += [f"    • {pt}" for pt in points]
-    if len(newer) > max_releases:
-        n = len(newer) - max_releases
+    if len(shown) > max_releases:
+        n = len(shown) - max_releases
         out.append(f"…and {n} older update{'s' if n != 1 else ''}.")
+    if hid_fixes:
+        out.append("Plus fixes — see the release notes.")
     return newer, "\n".join(out)
 
 
@@ -368,53 +398,151 @@ def _update_check(root, log_fn):
         pass
 
 
+def _notes_rows(notes: str):
+    """The "What's new" text → [(kind, text)]: "version" lines, "point"
+    bullets and "more" (the "…and N older updates" line)."""
+    rows = []
+    for ln in (notes or "").split("\n"):
+        st = ln.strip()
+        if not st:
+            continue
+        if st.startswith("•"):
+            rows.append(("point", st.lstrip("• ").strip()))
+        elif _re.match(r"v\d", st):
+            rows.append(("version", st))
+        else:                                   # "…and N older", "Plus fixes"
+            rows.append(("more", st))
+    return rows
+
+
+def _draw_emblem(cv, size):
+    """The tool's hextech emblem (nested gold diamonds, teal core) on a canvas
+    `size` px square — the same mark as the main window's header."""
+    k = size / 56.0
+    c = size / 2.0
+    def dia(r):
+        return (c, c - r * k, c + r * k, c, c, c + r * k, c - r * k, c)
+    cv.create_polygon(*dia(24), outline=GOLD, fill="", width=2)
+    cv.create_polygon(*dia(16), outline=EDGE_GOLD, fill="", width=1)
+    cv.create_polygon(*dia(8), outline=GOLD, fill=TEAL)
+
+
 def _ask_update(root, heading: str, notes: str, link: str) -> bool:
-    """The update dialog: what's new, a clickable link to the release notes
-    on GitHub, and Yes / No. Returns True for Yes. (A message box can't hold
-    a link.)"""
+    """The update dialog, drawn like the tool itself: header with the emblem,
+    "What's new" card, a link to the release notes on GitHub, and gold
+    buttons. Returns True for Update. (A message box can't hold a link.)"""
     import webbrowser
     win = tk.Toplevel(root)
-    win.title("Update Available")
+    win.title("LOL Client Tool  –  Update available")
     win.configure(bg=DARK)
     win.resizable(False, False)
+    # Tied to the main window only while it's on screen: a transient of a
+    # withdrawn window (the tool sitting in the tray) is hidden too, so the
+    # prompt would never appear.
+    shown = False
     try:
-        win.transient(root)
+        shown = bool(root.winfo_viewable())
     except Exception:
         pass
     answer = {"yes": False}
-    body = tk.Frame(win, bg=DARK, padx=18, pady=14)
+
+    # ── header: emblem · LOL CLIENT TOOL · UPDATE AVAILABLE, gold double rule
+    hdr = tk.Frame(win, bg=HEADER)
+    hdr.pack(fill="x")
+    logo = tk.Canvas(hdr, width=40, height=40, bg=HEADER, highlightthickness=0, bd=0)
+    logo.pack(side="left", padx=(18, 10), pady=8)
+    _draw_emblem(logo, 40)
+    tk.Label(hdr, text="LOL CLIENT TOOL", bg=HEADER, fg=TEXT_BRIGHT,
+             font=("Segoe UI", 14, "bold")).pack(side="left")
+    tk.Label(hdr, text="UPDATE AVAILABLE", bg=HEADER, fg=GOLD,
+             font=FONT_BTN).pack(side="left", padx=(12, 22), pady=(4, 0))
+    tk.Frame(win, bg=GOLD, height=1).pack(fill="x")
+    tk.Frame(win, bg=EDGE_GOLD, height=1).pack(fill="x")
+
+    body = tk.Frame(win, bg=DARK, padx=24, pady=16)
     body.pack(fill="both")
     tk.Label(body, text=heading, bg=DARK, fg=TEXT_BRIGHT, font=FONT_TITLE,
-             justify="left", anchor="w").pack(anchor="w")
-    if notes:
-        tk.Label(body, text="What's new:", bg=DARK, fg=GOLD, font=FONT_BTN,
-                 anchor="w").pack(anchor="w", pady=(10, 2))
-        tk.Label(body, text=notes, bg=DARK, fg=TEXT, font=FONT_LABEL,
-                 justify="left", anchor="w", wraplength=560).pack(anchor="w")
+             justify="left", anchor="w").pack(anchor="w", pady=(0, 14))
+
+    rows = _notes_rows(notes)
+    if rows:
+        # section header, as on the tool's pages: gold diamond, label, rule
+        sec = tk.Frame(body, bg=DARK)
+        sec.pack(fill="x", pady=(0, 8))
+        d = tk.Canvas(sec, width=10, height=10, bg=DARK, highlightthickness=0, bd=0)
+        d.create_polygon(5, 0, 10, 5, 5, 10, 0, 5, fill=GOLD, outline=GOLD)
+        d.pack(side="left", padx=(0, 8), pady=(2, 0))
+        tk.Label(sec, text="WHAT'S NEW", bg=DARK, fg=GOLD,
+                 font=FONT_SECTION).pack(side="left")
+        tk.Frame(sec, bg=EDGE_GOLD, height=1).pack(side="left", fill="x",
+                                                   expand=True, padx=(12, 0))
+        card = tk.Frame(body, bg=CARD, highlightthickness=1,
+                        highlightbackground=CARD_BORDER, padx=16, pady=12)
+        card.pack(fill="x")
+        first = True
+        for kind, text in rows:
+            if kind == "version":
+                tk.Label(card, text=text, bg=CARD, fg=TEXT_BRIGHT,
+                         font=("Segoe UI", 10, "bold"), justify="left",
+                         anchor="w", wraplength=540).pack(
+                             anchor="w", pady=(0 if first else 8, 2))
+            elif kind == "point":
+                line = tk.Frame(card, bg=CARD)
+                line.pack(anchor="w", fill="x")
+                tk.Label(line, text="◆", bg=CARD, fg=GOLD,
+                         font=("Segoe UI", 7)).pack(side="left", anchor="n",
+                                                    padx=(4, 8), pady=(3, 0))
+                tk.Label(line, text=text, bg=CARD, fg=TEXT, font=FONT_SMALL,
+                         justify="left", anchor="w", wraplength=500).pack(
+                             side="left", anchor="w")
+            else:
+                tk.Label(card, text=text, bg=CARD, fg=MUTED, font=FONT_SMALL,
+                         anchor="w").pack(anchor="w", pady=(8, 0))
+            first = False
+
     if link:
-        a = tk.Label(body, text="Release notes on GitHub", bg=DARK, fg=TEAL,
-                     font=FONT_LABEL + ("underline",), cursor="hand2", anchor="w")
-        a.pack(anchor="w", pady=(10, 0))
+        a = tk.Label(body, text="Read the full release notes on GitHub  ↗",
+                     bg=DARK, fg=TEAL, font=FONT_LABEL + ("underline",),
+                     cursor="hand2", anchor="w")
+        a.pack(anchor="w", pady=(12, 0))
         a.bind("<Button-1>", lambda _e: webbrowser.open(link))
-    tk.Label(body, text="Download and restart now?", bg=DARK, fg=TEXT,
-             font=FONT_LABEL, anchor="w").pack(anchor="w", pady=(12, 0))
-    row = tk.Frame(body, bg=DARK)
-    row.pack(anchor="e", pady=(12, 0))
+
+    tk.Label(body, text="Update now closes LOL Client Tool, installs the new "
+                        "version and opens the tool again in a few seconds. "
+                        "Only the tool restarts — not your computer.",
+             bg=DARK, fg=MUTED, font=FONT_SMALL, justify="left", anchor="w",
+             wraplength=560).pack(anchor="w", pady=(14, 0))
 
     def _close(yes):
         answer["yes"] = yes
         win.destroy()
-    tk.Button(row, text="Yes", width=9, command=lambda: _close(True),
-              bg=GOLD, fg=DARKER, activebackground=BRIGHT_GOLD, relief="flat",
-              font=FONT_BTN).pack(side="left", padx=(0, 8))
-    tk.Button(row, text="No", width=9, command=lambda: _close(False),
-              bg=PANEL, fg=TEXT, activebackground=NAV_ACTIVE, relief="flat",
-              font=FONT_BTN).pack(side="left")
+    # Plain buttons, ordinary wording: this is a decision, not decoration.
+    row = tk.Frame(body, bg=DARK)
+    row.pack(anchor="e", pady=(16, 0))
+    later = tk.Button(row, text="Not now", command=lambda: _close(False),
+                      bg=PANEL, fg=TEXT, activebackground=NAV_ACTIVE,
+                      activeforeground=TEXT, relief="flat", bd=0, cursor="hand2",
+                      font=FONT_LABEL, padx=18, pady=6, highlightthickness=1,
+                      highlightbackground=TRACK_OFF)
+    later.pack(side="left", padx=(0, 10))
+    go = tk.Button(row, text="Update now", command=lambda: _close(True),
+                   bg=GOLD, fg=DARKER, activebackground=BRIGHT_GOLD,
+                   activeforeground=DARKER, relief="flat", bd=0, cursor="hand2",
+                   font=("Segoe UI", 10, "bold"), padx=18, pady=6)
+    go.pack(side="left")
+
     win.protocol("WM_DELETE_WINDOW", lambda: _close(False))
     win.bind("<Escape>", lambda _e: _close(False))
     win.bind("<Return>", lambda _e: _close(True))
     try:
-        win.grab_set()
+        if shown:
+            win.transient(root)
+            win.grab_set()
+        win.update_idletasks()             # centre on the screen
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        win.geometry(f"+{max(0, (win.winfo_screenwidth() - w) // 2)}"
+                     f"+{max(0, (win.winfo_screenheight() - h) // 3)}")
+        win.lift()
     except Exception:
         pass
     win.wait_window()
@@ -456,7 +584,7 @@ def _do_update(dl_url: str, log_fn, root):
             log_fn(f"[update] Download incomplete ({done}/{total} bytes) — aborting.")
             tmp.unlink(missing_ok=True)
             return
-        log_fn("[update] Download complete — restarting…")
+        log_fn("[update] Download complete — restarting LOL Client Tool…")
         pid = os.getpid()
         log = exe.with_name("lol_update_log.txt")
         # The batch waits for THIS process to fully exit (so the exe lock is

@@ -3211,6 +3211,37 @@ class TestUpdateHighlights(unittest.TestCase):
         self.assertEqual(pts[0], "Rows were cut off on the left.")
         self.assertTrue(pts[1].endswith("…") and len(pts[1]) <= 90)
 
+    def test_dialog_is_not_hidden_with_a_tray_window(self):
+        # A transient of a withdrawn window is hidden too: with the tool in the
+        # tray (main window withdrawn) the prompt must stand on its own.
+        for viewable, tied in ((0, False), (1, True)):
+            root = MagicMock()
+            root.winfo_viewable.return_value = viewable
+            win = MagicMock()
+            win.winfo_reqwidth.return_value = 400
+            win.winfo_reqheight.return_value = 300
+            win.winfo_screenwidth.return_value = 1920
+            win.winfo_screenheight.return_value = 1080
+            widget = lambda *a, **k: MagicMock()
+            with patch.object(lol_tool.tk, "Toplevel", return_value=win), \
+                    patch.object(lol_tool.tk, "Frame", widget), \
+                    patch.object(lol_tool.tk, "Label", widget), \
+                    patch.object(lol_tool.tk, "Canvas", widget), \
+                    patch.object(lol_tool.tk, "Button", widget):
+                self.assertFalse(lol_tool._ask_update(root, "h", "n", "l"))
+            self.assertEqual(win.transient.called, tied)
+            self.assertEqual(win.grab_set.called, tied)
+            win.geometry.assert_called_with("+760+260")       # centred
+            win.wait_window.assert_called_once()
+
+    def test_whats_new_rows(self):
+        rows = lol_tool._notes_rows("v1.34.1 — A\n    • one\n    • two\nv1.34.0 — B\n…and 2 older updates.")
+        self.assertEqual(rows, [("version", "v1.34.1 — A"), ("point", "one"), ("point", "two"),
+                                ("version", "v1.34.0 — B"), ("more", "…and 2 older updates.")])
+        self.assertEqual(lol_tool._notes_rows("Plus fixes — see the release notes."),
+                         [("more", "Plus fixes — see the release notes.")])
+        self.assertEqual(lol_tool._notes_rows(""), [])
+
     def test_release_notes_link(self):
         one = [self.rel("v1.34.1", "v1.34.1 — x", "", html_url="https://h/v1.34.1")]
         self.assertEqual(lol_tool._notes_url(one), "https://h/v1.34.1")
@@ -3225,13 +3256,27 @@ class TestUpdateHighlights(unittest.TestCase):
         newer, notes = lol_tool._update_summary(rels, "1.30.0")
         self.assertEqual([r["tag_name"] for r in newer], ["v1.33.0", "v1.32.0", "v1.31.0"])
         lines = notes.split("\n")
-        self.assertEqual(lines[0], "v1.33.0 — Rune pages")
-        self.assertIn("    • Opens on Item Sets.", lines)
+        self.assertEqual(lines, ["v1.33.0 — Rune pages",
+                                 "    • Blind pick and custom games",   # the fix item is left out
+                                 "v1.32.0 — Item Sets tab",
+                                 "    • Opens on Item Sets.",
+                                 "Plus fixes — see the release notes."])  # v1.31.0 (fix only)
         self.assertNotIn("Old", notes)
         self.assertNotIn("Draft", notes)
-        _, notes = lol_tool._update_summary(rels, "1.30.0", max_releases=2)
-        self.assertTrue(notes.endswith("…and 1 older update."))
+        _, notes = lol_tool._update_summary(rels, "1.30.0", max_releases=1)
+        self.assertIn("…and 1 older update.", notes)
         self.assertEqual(lol_tool._update_summary(rels, "1.33.0"), ([], ""))
+
+    def test_fixes_are_listed_when_there_is_nothing_new(self):
+        rels = [self.rel("v1.31.0", "v1.31.0 — Shop fix", self.B131)]
+        _, notes = lol_tool._update_summary(rels, "1.30.0")
+        self.assertTrue(notes.startswith("v1.31.0 — Shop fix"))
+        self.assertIn("Rows were cut off on the left.", notes)
+        self.assertNotIn("Plus fixes", notes)
+        self.assertTrue(lol_tool._is_fix('"max pages reached" fixed'))
+        self.assertTrue(lol_tool._is_fix("Fix cut-off Item Sets in the in-game shop"))
+        self.assertFalse(lol_tool._is_fix("Opens on Item Sets"))
+        self.assertFalse(lol_tool._is_fix("One copy at a time"))
 
     def test_fetch_finds_the_newest_exe_and_the_prompt_shows_it(self):
         rels = [self.rel("v1.34.0", "v1.34.0 — No exe yet", "- x", exe=False),
@@ -3251,7 +3296,8 @@ class TestUpdateHighlights(unittest.TestCase):
             lol_tool._update_prompt(None, tag, url, print, notes, link)
         upd.assert_not_called()                              # answered No
         self.assertIn("v1.33.0 is available", shown["h"])
-        self.assertIn('• "max pages reached" fixed', shown["n"])
+        self.assertIn('• Blind pick and custom games', shown["n"])   # features, not fixes
+        self.assertNotIn("max pages", shown["n"])
         self.assertEqual(shown["l"], link)
         resp.status_code = 403
         with patch.object(lol_tool.requests, "get", return_value=resp):
